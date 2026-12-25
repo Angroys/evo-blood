@@ -1,0 +1,109 @@
+/// The loop: an outside command proposes a change in a fresh worktree, the change is measured, and
+/// it is kept or thrown away.
+namespace evo.loop
+
+fn no(why: str) -> evo.proc.Fail { evo.proc.Fail { why: why.clone() } }
+
+pub struct Plan {
+    /// The shell command that changes files in the current folder. The first line it prints
+    /// becomes the experiment's description.
+    pub propose: str
+    pub rounds: u64
+    /// Stop after this many rounds in a row without a better score; 0 never does.
+    pub patience: u64
+    /// Build on the best N results in turn.
+    pub top: u64
+    pub timeout: Option<u64>
+}
+
+/// Whether a proposer changed anything besides our own notes.
+fn changed(worktree: str, base: str) -> bool needs { std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    if evo.proc.git_text(worktree, ["rev-parse", "HEAD"])? != base { return true }
+    evo.proc.git_text(worktree, ["status", "--porcelain", "--", ".", ":(exclude).evo"])?.len() > 0
+}
+
+/// The first line with something on it, at most 200 bytes of it.
+fn first_line(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 4096, mut buf)?
+    for l in std.text.from_utf8_lossy(buf).lines() {
+        let t = l.trim().clone()
+        if t.len() > 0 { return t[0..t.floor_char_boundary(std.num.min(t.len(), 200))].clone() }
+    }
+    ""
+}
+
+fn node(s: evo.store.Space, id: str) -> evo.json.Obj needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    g.nodes[g.at(id)?].clone()
+}
+
+fn best(s: evo.store.Space, metric: str) -> (str, Option<f64>) needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    if g.best(metric) is .Some(i) { (g.ids[i].clone(), g.nodes[i].num("score")) } else { ("", .None) }
+}
+
+pub fn start(s: evo.store.Space, plan: Plan, guard: evo.proc.Guard) -> u8 needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    let metric = config.text("metric")
+    let limit = plan.timeout ?? config.int("per_exp_timeout", 1800)
+    if s.graph()?.frontier(metric).len() == 0 {
+        let id = evo.cmds.create(s, "root", "baseline")?
+        let code = evo.run.run(s, id, evo.run.Options { timeout: plan.timeout, force: false, staged: true }, guard)?
+        if !node(s, id)?.is("status", "\"committed\"") {
+            evo.proc.say("LOOP stopped: the baseline did not pass")
+            return if code == 0 { 1 } else { code }
+        }
+    }
+    let kept: u64 = 0
+    let idle: u64 = 0
+    let ran: u64 = 0
+    for round in 0..plan.rounds {
+        let g = s.graph()?
+        let from = g.frontier(metric)
+        if from.len() == 0 { fail no("there is no kept experiment to build on") }
+        let p = from[round % std.num.min(plan.top, from.len())]
+        let parent = g.ids[p].clone()
+        let parent_score = g.nodes[p].raw("score")
+        let before = best(s, metric)?
+        let id = evo.cmds.create(s, parent, "round ${round + 1}")?
+        ran += 1
+        let worktree = "${s.dir}/worktrees/$id"
+        let dir = s.experiment(id)
+        std.sys.Fs.write_atomic("${s.dir}/failures.txt", std.bytes.of_str(evo.cmds.failures(s)?))?
+        let env = evo.proc.environment(["EVO_"])
+        for kv in [("WORKTREE", worktree.clone()), ("TARGET", "$worktree/${config.text("target")}"), ("EXPERIMENT_ID", id.clone()), ("PARENT_ID", parent), ("PARENT_SCORE", parent_score), ("METRIC", metric.clone()), ("ROUND", "${round + 1}"), ("FAILURES", "${s.dir}/failures.txt")] {
+            env.push("EVO_${kv.0}=${kv.1}")
+        }
+        let base = evo.proc.git_text(worktree, ["rev-parse", "HEAD"])?
+        let e = evo.proc.shell(evo.proc.Job { command: plan.propose.clone(), dir: worktree.clone(), env, timeout: limit, out: "$dir/propose.log", err: "$dir/propose_err.log" }, guard, { _ => () })?
+        let why = ""
+        if e.signal != 0 { why = "interrupted" }
+        else if e.timed_out { why = "propose_timeout" }
+        else if e.code != 0 { why = "propose_exit_${e.code}" }
+        let text = first_line("$dir/propose.log")?
+        if text.len() > 0 { let _ = s.update(id) { n => n.put("hypothesis", evo.json.quote(text)) }? }
+        if why.len() == 0 && !changed(worktree, base)? { why = "the proposal changed nothing" }
+        if why.len() > 0 {
+            evo.cmds.discard(s, id, why, "", false)?
+            if e.signal != 0 { return evo.run.STOPPED }
+        } else {
+            let code = evo.run.run(s, id, evo.run.Options { timeout: plan.timeout, force: false, staged: true }, guard)?
+            if code == evo.run.STOPPED { return code }
+            let n = node(s, id)?
+            if n.is("status", "\"committed\"") { kept += 1 } else {
+                let reason = if n.is("status", "\"failed\"") { n.text("error") } else if !n.empty("gate_failures") { "gate_failed=${std.text.join(evo.json.texts(n.raw("gate_failures")), ",")}" } else { "score_regressed ($metric ${n.raw("score")}, parent ${node(s, n.text("parent"))?.raw("score")})" }
+                evo.cmds.discard(s, id, reason, "", false)?
+            }
+        }
+        let after = best(s, metric)?
+        let better = if after.1 is .Some(a) { if before.1 is .Some(b) { evo.graph.better(metric, a, b) } else { true } } else { false }
+        if better { idle = 0 } else { idle += 1 }
+        if plan.patience > 0 && idle >= plan.patience { break }
+    }
+    let end = best(s, metric)?
+    evo.proc.say("LOOP rounds=$ran kept=$kept best=${evo.json.number(end.1)} ${end.0}")
+    0
+}

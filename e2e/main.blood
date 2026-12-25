@@ -1,0 +1,112 @@
+/// End-to-end checks: runs a built evo-blood in throwaway repositories.
+/// usage: e2e PATH-TO-EVO-BLOOD
+namespace evo.e2e
+
+struct Lab { tool: str, dir: str, passed: u64, failed: u64 }
+
+struct Out { code: i64, text: str }
+
+/// Runs a shell script in the lab's repository, with the tool as `$T`; both streams together.
+fn Lab.sh(l: Lab, script: str) -> Out needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals } fails { std.sys.IoError } {
+    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=${l.dir}/home", "T=${l.tool}", "L=${l.dir}", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.test", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.test"]
+    let g = evo.proc.Guard.open()?
+    defer g.close()
+    let log = "${l.dir}/out"
+    let e = evo.proc.shell(evo.proc.Job { command: script.clone(), dir: "${l.dir}/repo", env, timeout: 120, out: log.clone(), err: log.clone() }, g, { _ => () })?
+    Out { code: if e.timed_out { 0 - 99 } else { e.code }, text: std.text.from_utf8_lossy(std.sys.Fs.read(log)?) }
+}
+
+/// One check: a script, its exit status, and text its output must have (or, after `!`, must not).
+fn Lab.check(mut l: Lab, name: str, script: str, code: i64, wants: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = l.sh(script)?
+    let bad: Vec<str> = []
+    if o.code != code { bad.push("exit status ${o.code}, not $code") }
+    for w in wants {
+        if w.starts_with("!") { if o.text.contains(w[1..]) { bad.push("has: ${w[1..]}") } }
+        else if !o.text.contains(w) { bad.push("lacks: $w") }
+    }
+    if bad.len() == 0 { l.passed += 1; evo.proc.say("ok   $name") } else {
+        l.failed += 1
+        evo.proc.say("FAIL $name\n  ${std.text.join(bad, "\n  ")}\n--- output\n${o.text}---")
+    }
+}
+
+/// A fresh repository with a value to improve; `more` are options for `init`.
+fn Lab.fresh(mut l: Lab, more: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${l.dir}/repo")?
+    l.check("set up", joined(r#"cd "$L" && rm -rf repo home && mkdir -p repo home && cd repo && git init -q -b main && echo 1 > value.txt &&
+cat > bench.sh <<'B'
+v=$(cat "$1")
+case $v in slow) (sleep 2; touch "$L/late") & sleep 60;; esac
+echo "{\"score\": $v}"
+B
+git add -A && git commit -qm base && "$T" init --target value.txt --benchmark 'sh bench.sh {target}' --metric max "#, more), 0, ["Initialized evo workspace run_0000"])?
+}
+
+fn joined(a: str, b: str) -> str { "$a$b" }
+
+const FIRST: str = r#""$T" new --parent root -m base >/dev/null && "$T" run exp_0000 >/dev/null; W=.evo/run_0000/worktrees; "#
+
+fn all(mut l: Lab) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    l.fresh("")?
+    l.check("an unknown command is a usage error", "\"$$T\" bogus", 2, ["unknown command"])?
+    l.check("keeps a better score and commits it", joined(FIRST, r#""$T" new --parent exp_0000 -m two >/dev/null; echo 2 > $W/exp_0001/value.txt; "$T" run exp_0001; git show evo/run_0000/exp_0001:value.txt; cat value.txt"#), 0, ["COMMITTED exp_0001 2.0 (+1.0000 vs parent)\n2\n1\n"])?
+    l.check("does not keep a worse score", r#""$T" new --parent exp_0001 -m worse >/dev/null; echo 1 > .evo/run_0000/worktrees/exp_0002/value.txt; "$T" run exp_0002; "$T" status"#, 0, ["EVALUATED exp_0002 score=1.0 score_regressed (parent=2.0)", "committed=2 evaluated=1", "best=2.0"])?
+    l.check("commands work from inside a worktree", r#"cd .evo/run_0000/worktrees/exp_0002 && "$T" status"#, 0, ["experiments=3"])?
+    l.check("many at once get different ids", r#"for i in 1 2 3 4 5 6 7 8; do "$T" new --parent exp_0001 -m "p$i" >/dev/null & done; wait; "$T" status; ls .evo/run_0000/worktrees | wc -l; git worktree list | wc -l"#, 0, ["experiments=11", " 11\n", " 12\n"])?
+    l.check("two runs of one experiment can't overlap", r#"echo 'sleep 1; echo "{\"score\": 3}"' > .evo/run_0000/worktrees/exp_0003/bench.sh; "$T" config set benchmark 'sh {worktree}/bench.sh {target}' >/dev/null
+"$T" run exp_0003 & sleep 0.5; "$T" run exp_0003; echo "second $?"; wait"#, 0, ["already has attempt 001 active", "second 1", "COMMITTED exp_0003 3.0"])?
+    l.check("discard removes the worktree and keeps the patch", r#"echo 9 > .evo/run_0000/worktrees/exp_0004/value.txt; echo new > .evo/run_0000/worktrees/exp_0004/new.txt; "$T" discard exp_0004 --reason no; ls .evo/run_0000/worktrees; git branch --list '*exp_0004'; cat .evo/run_0000/experiments/exp_0004/diff.patch"#, 0, ["DISCARDED exp_0004: no\nexp_0000", "!worktrees/exp_0004", "+9", "+new", "!project.md"])?
+    l.check("an outside score is committed too", r#"echo 8 > .evo/run_0000/worktrees/exp_0005/value.txt; "$T" done exp_0005 --score 8 && git show evo/run_0000/exp_0005:value.txt"#, 0, ["COMMITTED exp_0005 8.0\n8\n"])?
+    l.check("failures are listed", "\"$$T\" failures", 0, ["exp_0002 evaluated score=1.0 parent=exp_0001 score_regressed | worse", "exp_0004 discarded parent=exp_0001 no |"])?
+    l.check("gc keeps commits", r#""$T" gc >/dev/null; ls .evo/run_0000/worktrees; "$T" new --parent exp_0005 -m next >/dev/null; cat .evo/run_0000/worktrees/exp_0011/value.txt"#, 0, ["!exp_0005", "8\n"])?
+    l.check("reset needs a yes", "\"$$T\" reset", 1, ["--yes"])?
+    l.check("reset leaves nothing", r#""$T" reset --yes; git worktree list | wc -l; git for-each-ref; ls .evo; cat value.txt"#, 0, ["Reset", " 1\n", "!evo/run", "!run_0000", "1\n"])?
+
+    l.fresh("--per-exp-timeout 1")?
+    l.check("a timeout ends the whole benchmark", joined(FIRST, r#""$T" new --parent exp_0000 -m slow >/dev/null; echo slow > $W/exp_0001/value.txt; "$T" run exp_0001; sleep 2.5; ls "$L""#), 0, ["FAILED exp_0001 benchmark_timeout", "!late"])?
+    l.check("Ctrl-C ends the benchmark and records it", r#""$T" run exp_0001 --timeout 60 & p=$!; sleep 0.8; kill -INT $p; wait $p; echo "status $?"; sleep 2.5; ls "$L"; "$T" get exp_0001"#, 0, ["FAILED exp_0001 interrupted", "status 130", "!late", "\"status\": \"failed\""])?
+    l.check("abort stops a run", r#""$T" run exp_0001 --timeout 60 & sleep 0.8; "$T" abort exp_0001; wait; sleep 2; ls "$L"; "$T" status"#, 0, ["exited cleanly", "!late", "failed=1 active=0"])?
+    l.check("abort --force stops it at once", r#""$T" run exp_0001 --timeout 60 & sleep 0.8; "$T" abort exp_0001 --force; wait; sleep 2; ls "$L"; "$T" status; echo 5 > .evo/run_0000/worktrees/exp_0001/value.txt; "$T" run exp_0001"#, 0, ["SIGKILL sent", "!late", "active=1", "COMMITTED exp_0001 5.0"])?
+
+    l.fresh("--commit-strategy tracked-only --gate 'test ! -e {worktree}/bad'")?
+    l.check("tracked-only asks about new files", joined(FIRST, r#""$T" run exp_0000; echo "without $?"; "$T" run exp_0000 --i-staged-new-files yes"#), 0, ["1 untracked file(s)", ".evo/project.md", "without 1", "COMMITTED exp_0000 1.0"])?
+    l.check("a failing gate prevents keeping", r#""$T" new --parent exp_0000 -m bad >/dev/null; W=.evo/run_0000/worktrees; echo 4 > $W/exp_0001/value.txt; touch $W/exp_0001/bad; "$T" run exp_0001 --i-staged-new-files yes; "$T" run exp_0001 --check"#, 1, ["GATE_FAILED _init_gate", "EVALUATED exp_0001 score=4.0 gate_failed=_init_gate", "CHECK_FAILED"])?
+    l.check("unsupported settings are refused", r#"f=.evo/run_0000/config.json; sed -i.old 's/"execution_backend": "worktree"/"execution_backend": "pool"/' $f; "$T" new --parent exp_0000 -m x"#, 1, ["'pool' backend"])?
+
+    l.fresh("")?
+    // Raises the value by one, then breaks it, then changes nothing, then fails.
+    l.check("the loop keeps what helps", r#"cat > "$L/propose.sh" <<'P'
+v=$(cat "$EVO_TARGET")
+case $EVO_ROUND in
+  1|2|5) echo $((v + 1)) > value.txt; echo "raise to $((v + 1))";;
+  3) echo 0 > value.txt; echo "try zero";;
+  4) echo oops > value.txt; echo "try words";;
+  6) echo "do nothing";;
+  *) cp "$EVO_FAILURES" "$L/seen"; exit 7;;
+esac
+P
+"$T" loop --propose "sh '$L/propose.sh'" --rounds 7; "$T" tree; git show evo/run_0000/exp_0005:value.txt; cat "$L/seen"; cat value.txt"#, 0,
+        ["LOOP rounds=7 kept=3 best=4.0 exp_0005", "exp_0005 committed score=4.0 epoch=1 raise to 4", "exp_0003 discarded score=0.0", "score_regressed (max 0.0, parent 3.0) | try zero", "| try words", "the proposal changed nothing | do nothing", "DISCARDED exp_0007: propose_exit_7", "1\n"])?
+    l.check("the loop stops when nothing gets better", r#""$T" loop --propose 'echo 0 > value.txt' --rounds 9 --patience 2"#, 0, ["LOOP rounds=2 kept=0 best=4.0"])?
+    l.check("Ctrl-C ends the loop and its proposer", r#""$T" loop --propose '(sleep 2; touch "$L/late") & sleep 60' & p=$!; sleep 1; kill -TERM $p; wait $p; echo "status $?"; sleep 2; ls "$L"; "$T" status"#, 0, ["interrupted", "status 130", "!late", "active=0"])?
+
+    l.fresh("")?
+    l.check("a failing baseline stops the loop", r#"echo nope > value.txt; git commit -qam x; "$T" loop --propose true"#, 1, ["FAILED exp_0000", "LOOP stopped"])?
+}
+
+pub fn main() -> u8 {
+    provide { evo.proc.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { evo.proc.say("usage: e2e PATH-TO-EVO-BLOOD"); return 2 }
+        try {
+            let t = std.r#test.TempDir.with_prefix("evo-e2e")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let l = Lab { tool: std.sys.Fs.resolve(args[0])?, dir: std.sys.Fs.resolve(t.path())?, passed: 0, failed: 0 }
+            all(mut l)?
+            evo.proc.say("${l.passed} passed, ${l.failed} failed")
+            if l.failed == 0 { 0 } else { 1 }
+        } catch { std.sys.IoError { kind, path } => { evo.proc.say("${std.sys.IoError { kind, path }}"); 1 } }
+    }
+}

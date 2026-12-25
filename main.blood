@@ -1,0 +1,239 @@
+/// evo-blood: an experiment tree for a repository, with a benchmark that decides what is kept.
+namespace evo
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+usage: evo-blood COMMAND ...
+
+  init --target FILE --benchmark CMD --metric {max,min} [--gate CMD]
+       [--per-exp-timeout SEC] [--commit-strategy {all,tracked-only}] [--name NAME]
+  new --parent ID -m TEXT       an experiment with its own branch and worktree
+  run ID [--check] [--timeout SEC] [--force] [--i-staged-new-files yes]
+  loop --propose CMD [--rounds N] [--patience N] [--top N] [--timeout SEC]
+                                propose, measure, keep or discard, repeat
+  done ID --score X [--traces DIR] [--no-compare]
+  abort ID [--timeout SEC] [--force]
+
+  discard ID --reason TEXT [--failure-class {build,eval,hypothesis}] [--force]
+  prune ID [--exhausted | --invalid] [--reason TEXT] [--yes]
+  restore ID
+  gc                            remove the worktrees of finished experiments
+  reset --yes                   delete the active run
+
+  status | tree | frontier [--strategy {argmax,top_k}] [--params JSON]
+  failures | awaiting | discards [--like TEXT]
+  get ID [FILE] | show ID | path ID | diff ID [ID] | traces ID [TASK]
+
+  gate add ID --name NAME --command CMD [--phase {pre,post}]
+  gate list ID | gate remove ID --name NAME | gate check ID [--timeout SEC]
+  annotate ID [TASK] TEXT | annotations [--task TASK] [--exp ID]
+  set ID [--tag TAG] [--note TEXT] | note TEXT
+  notes [--exp ID] [--workspace] [--limit N]
+  infra event -m TEXT [--breaking] | infra log [--limit N]
+  config show | config set FIELD VALUE
+"""
+
+struct Usage { why: str }
+
+/// What a command accepts.
+struct Spec { min: u64, max: u64, valued: str, flags: str, required: str }
+
+fn spec(c: str) -> Option<Spec> {
+    let s = match c {
+        "init" => Spec { min: 0, max: 0, valued: "target benchmark metric gate host per-exp-timeout commit-strategy name", flags: "", required: "target benchmark metric" }
+        "new" => Spec { min: 0, max: 0, valued: "parent message", flags: "", required: "parent message" }
+        "run" => Spec { min: 1, max: 1, valued: "timeout i-staged-new-files", flags: "check force", required: "" }
+        "loop" => Spec { min: 0, max: 0, valued: "propose rounds patience top timeout", flags: "", required: "propose" }
+        "done" => Spec { min: 1, max: 1, valued: "score traces", flags: "no-compare", required: "score" }
+        "abort" => Spec { min: 1, max: 1, valued: "timeout", flags: "force", required: "" }
+        "discard" => Spec { min: 1, max: 1, valued: "reason failure-class", flags: "force", required: "reason" }
+        "prune" => Spec { min: 1, max: 1, valued: "reason", flags: "exhausted invalid yes", required: "" }
+        "restore" | "show" | "path" | "gate list" => Spec { min: 1, max: 1, valued: "", flags: "", required: "" }
+        "gc" | "status" | "tree" | "failures" | "awaiting" | "config show" => Spec { min: 0, max: 0, valued: "", flags: "", required: "" }
+        "reset" => Spec { min: 0, max: 0, valued: "", flags: "yes", required: "" }
+        "frontier" => Spec { min: 0, max: 0, valued: "strategy params", flags: "", required: "" }
+        "discards" => Spec { min: 0, max: 0, valued: "like", flags: "", required: "" }
+        "get" | "diff" | "traces" => Spec { min: 1, max: 2, valued: "", flags: "", required: "" }
+        "gate add" => Spec { min: 1, max: 1, valued: "name command phase", flags: "", required: "name command" }
+        "gate remove" => Spec { min: 1, max: 1, valued: "name", flags: "", required: "name" }
+        "gate check" => Spec { min: 1, max: 1, valued: "timeout", flags: "", required: "" }
+        "annotate" => Spec { min: 2, max: 3, valued: "", flags: "", required: "" }
+        "annotations" => Spec { min: 0, max: 0, valued: "task exp", flags: "", required: "" }
+        "set" => Spec { min: 1, max: 1, valued: "tag note", flags: "", required: "" }
+        "note" => Spec { min: 1, max: 1, valued: "", flags: "", required: "" }
+        "notes" => Spec { min: 0, max: 0, valued: "exp limit", flags: "workspace", required: "" }
+        "infra event" => Spec { min: 0, max: 0, valued: "message", flags: "breaking", required: "message" }
+        "infra log" => Spec { min: 0, max: 0, valued: "limit", flags: "", required: "" }
+        "config set" => Spec { min: 2, max: 2, valued: "", flags: "", required: "" }
+        _ => return .None
+    }
+    .Some(s)
+}
+
+struct Args { words: Vec<str>, names: Vec<str>, values: Vec<str> }
+
+fn Args.has(a: Args, name: str) -> bool { a.names.contains(name) }
+
+/// An option's value, or nothing. The last one counts.
+fn Args.maybe(a: Args, name: str) -> Option<str> {
+    let i = a.names.len()
+    while i > 0 { i -= 1; if a.names[i] == name { return .Some(a.values[i].clone()) } }
+    .None
+}
+
+fn Args.get(a: Args, name: str) -> str { a.maybe(name) ?? "" }
+
+fn Args.word(a: Args, i: u64) -> str { if i < a.words.len() { a.words[i].clone() } else { "" } }
+
+fn Args.count(a: Args, name: str) -> Option<u64> fails { Usage } {
+    let .Some(v) = a.maybe(name) else { return .None }
+    try { .Some(std.num.parse_u64(v)?) } catch { _ => fail Usage { why: "argument --$name: invalid int value: '$v'" } }
+}
+
+fn Args.choice(a: Args, name: str, allowed: str) fails { Usage } {
+    let .Some(v) = a.maybe(name) else { return }
+    if !allowed.split(" ").contains(v) { fail Usage { why: "argument --$name: invalid choice: '$v' (choose from ${allowed.replace(" ", ", ")})" } }
+}
+
+fn parse(all: Vec<str>, from: u64, s: Spec) -> Args fails { Usage } {
+    let a = Args { words: [], names: [], values: [] }
+    let i = from
+    let plain = false
+    while i < all.len() {
+        let arg = all[i].clone()
+        i += 1
+        if !plain && arg == "--" { plain = true; continue }
+        if plain || !arg.starts_with("-") || arg == "-" { a.words.push(arg); continue }
+        let name = if arg == "-m" { "message" } else if arg.starts_with("--") { arg[2..].clone() } else { arg.clone() }
+        let inline: Option<str> = .None
+        if arg.starts_with("--") && arg.contains("=") {
+            let cut = arg.find("=") ?? 0
+            name = arg[2..cut].clone()
+            inline = .Some(arg[cut + 1..].clone())
+        }
+        if inline.is_none() && s.flags.split(" ").contains(name) { a.names.push(name); a.values.push(""); continue }
+        if name.len() == 0 || !s.valued.split(" ").contains(name) { fail Usage { why: "unrecognized arguments: $arg" } }
+        if inline is .Some(v) { a.names.push(name); a.values.push(v.clone()); continue }
+        if i >= all.len() { fail Usage { why: "argument $arg: expected one argument" } }
+        a.names.push(name)
+        a.values.push(all[i].clone())
+        i += 1
+    }
+    for r in s.required.split(" ") { if r.len() > 0 && !a.has(r) { fail Usage { why: "the following arguments are required: --$r" } } }
+    if a.words.len() < s.min { fail Usage { why: "${s.min - a.words.len()} more argument(s) required" } }
+    if a.words.len() > s.max { fail Usage { why: "unrecognized arguments: ${a.words[s.max]}" } }
+    a
+}
+
+/// Runs something that must clean up when a signal arrives.
+fn guarded(c: str, a: Args, s: evo.store.Space) -> u8 needs { evo.proc.Host } fails { Usage, evo.proc.Fail, std.sys.IoError } {
+    let timeout = a.count("timeout")?
+    if timeout is .Some(t) { if t == 0 { fail Usage { why: "argument --timeout: must be positive" } } }
+    let rounds = a.count("rounds")? ?? 10
+    let patience = a.count("patience")? ?? 0
+    let top = std.num.max(a.count("top")? ?? 1, 1)
+    a.choice("i-staged-new-files", "yes")?
+    let g = evo.proc.Guard.open()?
+    defer g.close()
+    if c == "loop" { return evo.loop.start(s, evo.loop.Plan { propose: a.get("propose"), rounds, patience, top, timeout }, g)? }
+    if c == "gate check" { return evo.run.check_gates(s, a.word(0), timeout ?? 60, g)? }
+    if a.has("check") { return evo.run.check(s, a.word(0), timeout, g)? }
+    evo.run.run(s, a.word(0), evo.run.Options { timeout, force: a.has("force"), staged: a.has("i-staged-new-files") }, g)?
+}
+
+fn act(c: str, a: Args) -> u8 needs { evo.proc.Host } fails { Usage, evo.proc.Fail, std.sys.IoError } {
+    if c == "init" {
+        a.choice("metric", "max min")?
+        a.choice("commit-strategy", "all tracked-only")?
+        let timeout = a.count("per-exp-timeout")? ?? 1800
+        if timeout == 0 { fail Usage { why: "argument --per-exp-timeout: must be positive" } }
+        evo.cmds.init(evo.cmds.Setup { target: a.get("target"), benchmark: a.get("benchmark"), metric: a.get("metric"), gate: a.get("gate"), host: a.maybe("host") ?? "generic", strategy: a.maybe("commit-strategy") ?? "all", name: a.get("name"), timeout })?
+        return 0
+    }
+    let s = evo.store.Space.open()?
+    let id = a.word(0)
+    match c {
+        "run" | "loop" | "gate check" => return guarded(c, a, s)?
+        "new" => evo.cmds.new(s, a.get("parent"), a.get("message"))?
+        "done" => {
+            let x = try { std.num.parse_f64(a.get("score"))? } catch { _ => fail Usage { why: "argument --score: invalid float value: '${a.get("score")}'" } }
+            if !std.f64.is_finite(x) { fail Usage { why: "argument --score: must be finite" } }
+            evo.cmds.done(s, id, x, a.get("traces"), !a.has("no-compare"))?
+        }
+        "abort" => evo.cmds.abort(s, id, a.count("timeout")? ?? 5, a.has("force"))?
+        "discard" => { a.choice("failure-class", "build eval hypothesis")?; evo.cmds.discard(s, id, a.get("reason"), a.get("failure-class"), a.has("force"))? }
+        "prune" => {
+            if a.has("invalid") && a.has("exhausted") { fail Usage { why: "argument --invalid: not allowed with argument --exhausted" } }
+            evo.cmds.prune(s, id, a.has("invalid"), a.has("yes"), a.maybe("reason"))?
+        }
+        "restore" => evo.cmds.restore(s, id)?
+        "gc" => evo.cmds.gc(s)?
+        "reset" => {
+            if !a.has("yes") { fail evo.proc.Fail { why: "reset is destructive; re-run with --yes" } }
+            evo.cmds.reset(s)?
+        }
+        "status" => evo.cmds.status(s)?
+        "tree" => evo.proc.say(s.graph()?.tree())
+        "frontier" => evo.cmds.frontier(s, a.get("strategy"), a.get("params"))?
+        "failures" => std.sys.Stdio.write_out(evo.cmds.failures(s)?)?
+        "awaiting" => evo.cmds.with_status(s, "evaluated", "")?
+        "discards" => evo.cmds.with_status(s, "discarded", a.get("like"))?
+        "get" => if a.words.len() > 1 { evo.cmds.get_file(s, id, a.word(1))? } else { evo.cmds.get(s, id)? }
+        "show" => evo.cmds.show(s, id)?
+        "path" => evo.cmds.path(s, id)?
+        "diff" => evo.cmds.diff(s, id, a.word(1))?
+        "traces" => evo.cmds.traces(s, id, a.word(1))?
+        "gate add" => { a.choice("phase", "pre post")?; evo.cmds.gate_add(s, id, a.get("name"), a.get("command"), a.maybe("phase") ?? "post")? }
+        "gate list" => evo.cmds.gate_list(s, id)?
+        "gate remove" => evo.cmds.gate_remove(s, id, a.get("name"))?
+        "annotate" => if a.words.len() > 2 { evo.cmds.annotate(s, id, .Some(a.word(1)), a.word(2))? } else { evo.cmds.annotate(s, id, .None, a.word(1))? }
+        "annotations" => evo.cmds.annotations(s, a.get("task"), a.get("exp"))?
+        "set" => evo.cmds.set(s, id, a.get("tag"), a.get("note"))?
+        "note" => evo.cmds.note(s, id)?
+        "notes" => evo.cmds.notes(s, a.get("exp"), a.has("workspace"), a.count("limit")? ?? 0)?
+        "infra event" => evo.cmds.event(s, a.get("message"), a.has("breaking"))?
+        "infra log" => evo.cmds.events(s, a.count("limit")? ?? 0)?
+        "config show" => evo.cmds.config_show(s)?
+        _ => evo.cmds.config_set(s, id, a.word(1))?
+    }
+    0
+}
+
+fn complain(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("$text\n")? } catch { std.sys.IoError { .. } => {} } }
+
+pub fn main() -> u8 {
+    provide { evo.proc.Host } {
+        let all = std.os.args()
+        if all.len() == 0 { complain(USAGE.trim()); return 2 }
+        if all[0] == "-h" || all[0] == "--help" || all[0] == "help" { evo.proc.say(USAGE.trim()); return 0 }
+        if all[0] == "--version" || all[0] == "-V" { evo.proc.say("evo-blood $VERSION"); return 0 }
+        let name = all[0].clone()
+        let from: u64 = 1
+        if (name == "gate" || name == "infra" || name == "config") && all.len() > 1 { name = "$name ${all[1]}"; from = 2 }
+        try {
+            let .Some(s) = spec(name) else { fail Usage { why: "unknown command '$name'; see evo-blood --help" } }
+            act(name, parse(all, from, s)?)?
+        } catch {
+            Usage { why } => { complain("evo-blood: error: $why"); 2 }
+            evo.proc.Fail { why } => { complain("ERROR: $why"); 1 }
+            std.sys.IoError { kind, path } => { complain("ERROR: ${std.sys.IoError { kind, path }}"); 1 }
+        }
+    }
+}
+
+fn parsed(all: Vec<str>) -> str {
+    let .Some(s) = spec(all[0]) else { return "unknown" }
+    try { let a = parse(all, 1, s)?; "${std.text.join(a.words, ",")} ${std.text.join(a.names, ",")} ${std.text.join(a.values, ",")}" } catch { Usage { why } => why }
+}
+
+test "arguments" {
+    assert parsed(["run", "e", "--check", "--timeout=5"]) == "e check,timeout ,5"
+    assert parsed(["new", "-m", "-x", "--parent", "root"]) == " message,parent -x,root"
+    assert parsed(["new", "-m", "x"]) == "the following arguments are required: --parent"
+    assert parsed(["run"]) == "1 more argument(s) required"
+    assert parsed(["run", "a", "b"]) == "unrecognized arguments: b"
+    assert parsed(["run", "a", "--nope"]) == "unrecognized arguments: --nope"
+    assert parsed(["run", "a", "--timeout"]) == "argument --timeout: expected one argument"
+    assert parsed(["note", "--", "-x"]) == "-x  "
+}

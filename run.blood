@@ -1,0 +1,595 @@
+/// Running one experiment: gates, the benchmark, its score, and keeping or not keeping the change.
+namespace evo.run
+
+
+/// Exit status when a signal ended a run.
+pub const STOPPED: u8 = 130
+
+const MAX_RESULT: u64 = 256 * 1024 * 1024
+
+fn no(why: str) -> evo.proc.Fail { evo.proc.Fail { why: why.clone() } }
+
+fn q(s: str) -> str { evo.json.quote(s) }
+
+pub struct Score { pub value: f64, pub result: str }
+
+/// The score in a result object: a finite number, or text that holds one.
+fn score_of(json: [u8], source: str) -> Score fails { evo.proc.Fail } {
+    let result = try { evo.json.canonical(json)? } catch { e => fail no("$source is not valid JSON: $e") }
+    let o = try { evo.json.Obj.parse(std.bytes.of_str(result))? } catch { _ => fail no("$source missing 'score' field") }
+    if !o.has("score") { fail no("$source missing 'score' field") }
+    let raw = o.raw("score")
+    let text = if raw.starts_with("\"") { o.text("score").trim().clone() } else { raw.clone() }
+    let value = try { std.num.parse_f64(text)? } catch { _ => fail no("$source 'score' is not a number: $raw") }
+    if !std.f64.is_finite(value) { fail no("$source 'score' is not a finite number: $raw") }
+    Score { value, result }
+}
+
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The start of some output on one line, for a message.
+fn preview(b: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(b).trim().clone()
+    let end = text.floor_char_boundary(std.num.min(text.len(), 200))
+    let start = text[0..end].clone()
+    let short = start.replace("\n", "\\n")
+    if end < text.len() { short.push("...") }
+    short
+}
+
+/// The score that a benchmark wrote to its result file or, when there is no such file, printed.
+/// The whole output is read only when it can be a JSON object.
+fn read_score(result: str, log: str) -> Score needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    if std.sys.Fs.exists(result)? {
+        let size = std.sys.Fs.stat(result)?.len
+        if size == 0 { fail no("$result is empty (benchmark crashed mid-publish)") }
+        if size > MAX_RESULT { fail no("$result is too large") }
+        return score_of(std.sys.Fs.read(result)?, result)?
+    }
+    let fd = std.sys.Fs.open(log, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // The first piece that has something other than white space in it.
+    while at < size {
+        head.clear()
+        let got = std.sys.Fs.read_at(fd, at, 4096, mut head)?
+        if got == 0 { break }
+        let skip: u64 = 0
+        while skip < head.len() && blank(head.view_of()[skip]) { skip += 1 }
+        if skip < head.len() {
+            if head.view_of()[skip] != '{' || size > MAX_RESULT { fail no("Benchmark stdout is not a single JSON object; got: '${preview(head.view_of()[skip..])}'") }
+            return try { score_of(std.sys.Fs.read(log)?, "Benchmark stdout")? } catch {
+                evo.proc.Fail { why } => fail no(if why.contains("not valid JSON") { "Benchmark stdout is not a single JSON object; got: '${preview(head.view_of()[skip..])}'" } else { why })
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+            }
+        }
+        at += got
+    }
+    fail no("Benchmark output was empty")
+}
+
+/// Everything one run or check needs.
+struct Ctx {
+    s: evo.store.Space
+    config: evo.json.Obj
+    id: str
+    node: evo.json.Obj
+    worktree: str
+    target: str
+    /// Where logs go.
+    dir: str
+    /// What the name of a gate's log starts with.
+    log_prefix: str
+    timeout: u64
+    env: Vec<str>
+    gate_env: Vec<str>
+}
+
+fn fill(template: str, target: str, worktree: str) -> str { template.replace("{target}", target).replace("{worktree}", worktree) }
+
+fn Ctx.new(s: evo.store.Space, config: evo.json.Obj, id: str, node: evo.json.Obj, dir: str, label: str, timeout: u64) -> Ctx needs { std.sys.Env } {
+    let worktree = node.text("worktree")
+    let env = evo.proc.environment(["EVO_TRACES_DIR", "EVO_WORKTREE", "EVO_EXPERIMENT_ID", "EVO_ATTEMPT", "EVO_RESULT_PATH", "EVO_CHECKPOINT_DIR"])
+    for kv in [("EVO_TRACES_DIR", "$dir/traces"), ("EVO_WORKTREE", worktree.clone()), ("EVO_EXPERIMENT_ID", id.clone()), ("EVO_ATTEMPT", label.clone()), ("EVO_RESULT_PATH", "$dir/result.json"), ("EVO_CHECKPOINT_DIR", "$dir/checkpoints")] {
+        env.push("${kv.0}=${kv.1}")
+    }
+    Ctx { target: "$worktree/${config.text("target")}", s: s.clone(), config: config.clone(), id: id.clone(), node: node.clone(), worktree, dir: dir.clone(), log_prefix: "gate_", timeout, env, gate_env: evo.proc.environment(["EVO_"]) }
+}
+
+struct Gate { name: str, from: str, command: str, pre: bool }
+
+fn Ctx.gates(c: Ctx, g: evo.graph.Graph, at: str) -> Vec<Gate> fails { evo.proc.Fail } {
+    let out: Vec<Gate> = []
+    if c.config.some("gate") is .Some(command) {
+        out.push(Gate { name: "_init_gate", from: "config", command: fill(command, c.target, c.worktree), pre: false })
+    }
+    for x in g.gates(at)? {
+        out.push(Gate { name: x.0.text("name"), from: x.1.clone(), command: fill(x.0.text("command"), c.target, c.worktree), pre: x.0.text("phase") == "pre" })
+    }
+    out
+}
+
+struct Verdict { records: Vec<str>, failed: Vec<str>, stopped: bool }
+
+/// Runs the gates of one phase. `strict` ends at the first timeout.
+fn Ctx.run_gates(c: Ctx, gates: Vec<Gate>, pre: bool, strict: bool, guard: evo.proc.Guard, mut v: Verdict) needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { evo.proc.Fail, std.sys.IoError } {
+    for g in gates {
+        if g.pre != pre { continue }
+        let log = "${c.dir}/${c.log_prefix}${g.name.replace("/", "_")}.log"
+        let e = evo.proc.shell(evo.proc.Job { command: g.command.clone(), dir: c.s.root.clone(), env: c.gate_env.clone(), timeout: c.timeout, out: log.clone(), err: log }, guard, { _ => () })?
+        if e.signal != 0 { v.stopped = true; fail no("interrupted") }
+        let passed = !e.timed_out && e.code == 0
+        let r = evo.json.Obj.new()
+        r.put("name", q(g.name))
+        r.put("from", q(g.from))
+        r.put("command", q(g.command))
+        r.put("phase", if pre { "\"pre\"" } else { "\"post\"" })
+        r.put("passed", evo.json.boolean(passed))
+        r.put("returncode", if e.timed_out { "null" } else { "${e.code}" })
+        if e.timed_out { r.put("error", "\"gate_timeout\"") }
+        v.records.push(r.encode())
+        if e.timed_out && strict { fail no("gate_timeout:${g.name}") }
+        if !passed { v.failed.push(g.name.clone()) }
+    }
+}
+
+fn Ctx.benchmark_command(c: Ctx) -> str { fill(c.config.text("benchmark"), c.target, c.worktree) }
+
+fn bench_record(command: str, code: i64, result: str) -> str {
+    let r = evo.json.Obj.new()
+    r.put("command", q(command))
+    r.put("result", result.clone())
+    r.put("returncode", "$code")
+    r.encode()
+}
+
+/// Names of the trace files a benchmark left.
+fn traces(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/traces") ?? [] { if e.name.ends_with(".json") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Runs the benchmark and reads its score. `record` says what happened, even on failure.
+fn Ctx.benchmark(c: Ctx, guard: evo.proc.Guard, mut record: str, mut stopped: bool, need_file: bool, started: u32 -> () from { started }) -> Score needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { evo.proc.Fail, std.sys.IoError } {
+    let command = c.benchmark_command()
+    let e = evo.proc.shell(evo.proc.Job { command: command.clone(), dir: c.s.root.clone(), env: c.env.clone(), timeout: c.timeout, out: "${c.dir}/benchmark.log", err: "${c.dir}/benchmark_err.log" }, guard, started)?
+    if e.signal != 0 { stopped = true; fail no("interrupted") }
+    if e.timed_out { fail no("benchmark_timeout") }
+    if e.code != 0 {
+        record = bench_record(command, e.code, "null")
+        fail no("benchmark_exit_${e.code}")
+    }
+    if need_file && !std.sys.Fs.exists("${c.dir}/result.json")? { fail no("missing_result_json") }
+    let score = read_score("${c.dir}/result.json", "${c.dir}/benchmark.log")?
+    record = bench_record(command, 0, score.result)
+    // Task results that never made it into the total are easy to miss.
+    let tasks: u64 = 0
+    for t in traces(c.dir) { if t.starts_with("task_") { tasks += 1 } }
+    let o = try { evo.json.Obj.parse(std.bytes.of_str(score.result))? } catch { _ => evo.json.Obj.new() }
+    if tasks > 1 && o.empty("tasks") { fail no("tasks_missing_from_result (benchmark wrote $tasks per-task traces to traces/ but the result has no `tasks` object)") }
+    score
+}
+
+/// The mean of the task scores that a failed benchmark had written.
+fn salvage(dir: str) -> Option<Score> needs { std.sys.Fs } {
+    let tasks = evo.json.Obj.new()
+    let sum = 0.0
+    for name in traces(dir) {
+        let o = try { evo.store.read_json("$dir/traces/$name")? } catch { _ => return .None }
+        let value = if o.has("score") { let .Some(x) = o.num("score") else { return .None }; x } else { 0.0 }
+        if !std.f64.is_finite(value) { continue }
+        if !o.has("task_id") { return .None }
+        tasks.put(if o.raw("task_id").starts_with("\"") { o.text("task_id") } else { o.raw("task_id") }, if o.has("score") { evo.json.canonical(std.bytes.of_str(o.raw("score"))) ?? "0.0" } else { "0.0" })
+        sum += value
+    }
+    if tasks.keys.len() == 0 { return .None }
+    let mean = rounded(sum / tasks.keys.len().to_f64(), 4)
+    let r = evo.json.Obj.new()
+    r.put("score", evo.json.float(mean))
+    r.put("tasks", tasks.encode())
+    .Some(Score { value: mean, result: r.encode() })
+}
+
+pub fn rounded(x: f64, places: u8) -> f64 {
+    let s = ""
+    std.text.push_f64_ties_even(mut s, x, places)
+    std.num.parse_f64(s) ?? x
+}
+
+fn result_file(c: Ctx, score: Option<f64>, status: str, extra: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    write_result(c.s, c.id, c.node, score, status, extra)?
+}
+
+pub fn write_result(s: evo.store.Space, id: str, node: evo.json.Obj, score: Option<f64>, status: str, extra: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let r = evo.json.Obj.new()
+    r.put("experiment_id", q(id))
+    r.put("score", evo.json.number(score))
+    r.put("status", q(status))
+    r.put("timestamp", q(evo.proc.now()))
+    r.put("eval_epoch", node.raw("eval_epoch"))
+    for e in extra { r.put(e.0, e.1.clone()) }
+    evo.store.write_json("${s.experiment(id)}/result.json", r.encode())?
+}
+
+/// Commits what changed in a worktree; the resulting commit.
+pub fn commit(worktree: str, id: str, message: str, strategy: str) -> str needs { std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    if evo.proc.git_text(worktree, ["status", "--porcelain"])?.len() > 0 {
+        let _ = evo.proc.git_text(worktree, ["add", if strategy == "tracked-only" { "-u" } else { "-A" }])?
+        if evo.proc.git(worktree, ["diff", "--cached", "--quiet"])?.code != 0 {
+            let _ = evo.proc.git_text(worktree, ["commit", "-m", "evo: $id $message"])?
+        }
+    }
+    evo.proc.git_text(worktree, ["rev-parse", "HEAD"])?
+}
+
+/// Keeps a commit reachable after its branch is gone.
+pub fn anchor(s: evo.store.Space, id: str, commit: str) needs { std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    let _ = evo.proc.git_text(s.root, ["update-ref", "refs/evo-anchor/${s.run}/$id", commit.clone()])?
+}
+
+pub fn blocked(config: evo.json.Obj, parent: str) fails { evo.proc.Fail } {
+    if config.is("comparison_blocked", "true") && parent != "root" { fail no("comparison is blocked for the current eval epoch until a new root baseline is committed") }
+}
+
+/// Files that git neither tracks nor ignores.
+fn untracked(worktree: str) -> Vec<str> needs { std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    let text = evo.proc.git_text(worktree, ["ls-files", "--others", "--exclude-standard"])?
+    if text.len() == 0 { [] } else { text.lines() }
+}
+
+/// The state of a running attempt, on disk so that others can see it.
+struct State { path: str, o: evo.json.Obj }
+
+fn State.set(mut t: State, phase: str, status: str, extra: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    t.o.put("phase", q(phase))
+    t.o.put("status", q(status))
+    t.o.put("updated_at", q(evo.proc.now()))
+    for e in extra { t.o.put(e.0, e.1.clone()) }
+    evo.store.write_json(t.path, t.o.encode())?
+}
+
+pub struct Options { pub timeout: Option<u64>, pub force: bool, pub staged: bool }
+
+/// Whether the process that runs an attempt is still there. It holds a lock while it runs, so a
+/// process id that was given to another program can't mislead us.
+pub fn running(s: evo.store.Space, id: str, attempt: u64) -> bool needs { std.sys.Fs, std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    let dir = s.attempt(id, attempt)
+    if std.sys.Fs.exists("$dir/driver.lock")? {
+        let fd = std.sys.Fs.open("$dir/driver.lock", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        return !evo.store.take(fd)?
+    }
+    evo.proc.alive(evo.store.read_json("$dir/attempt_state.json")?.int("pid", 0))
+}
+
+/// What a run decided.
+struct Decision { score: Score, keep: bool, commit: str }
+
+/// Runs an experiment and keeps or doesn't keep its change; the exit status.
+pub fn run(s: evo.store.Space, id: str, opts: Options, guard: evo.proc.Guard) -> u8 needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    s.refuse_unsupported(config)?
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    if g.invalidated_by(id)? is .Some(by) { fail no("$id is under invalidated lineage $by; branch from the best valid node instead. Use `evo-blood run --check $id` only for forensics.") }
+    let status = node.text("status")
+    if status != "pending" && status != "active" && status != "evaluated" && status != "failed" { fail no("$id has status '$status' -- cannot run again") }
+    let parent = node.text("parent")
+    blocked(config, parent)?
+    let max = config.int("max_attempts", 3)
+    let used = node.int("evaluated_attempts", 0)
+    if used >= max { fail no("$id exhausted $used/$max attempts. Discard with `evo-blood discard $id --reason \"...\"` or branch elsewhere.") }
+    let worktree = node.text("worktree")
+    if !(std.sys.Fs.exists(worktree)?) { fail no("the worktree of $id is gone; branch a new experiment from its parent") }
+    let strategy = if config.text("commit_strategy") == "tracked-only" { "tracked-only" } else { "all" }
+    if strategy == "tracked-only" && !opts.staged {
+        let left = untracked(worktree)?
+        if left.len() > 0 { fail no("$id cannot run: commit_strategy=tracked-only and ${left.len()} untracked file(s) in worktree $worktree:\n  ${std.text.join(left, "\n  ")}\nRun `git add` on new source files, leave the rest, and run again with `--i-staged-new-files yes`.") }
+    }
+
+    // Claiming the attempt happens under the lock, so two runs can't both start.
+    let attempt: u64 = 0
+    let driver = std.sys.Fs.open("/dev/null", .Read)?
+    defer std.sys.Fs.close_quiet(move driver)
+    {
+        let lock = s.lock("graph.json")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let now = s.graph()?
+        let i = now.at(id)?
+        let last = now.nodes[i].int("current_attempt", 0)
+        if now.nodes[i].text("status") == "active" && !opts.force && running(s, id, last)? {
+            fail no("$id already has attempt ${evo.store.padded(last, 3)} active. Wait for it to finish, run `evo-blood abort $id` to stop it, or pass --force to start a parallel attempt.")
+        }
+        attempt = last + 1
+        let dir = s.attempt(id, attempt)
+        std.sys.Fs.make_dir_all("$dir/traces")?
+        std.sys.Fs.make_dir_all("$dir/checkpoints")?
+        let fresh = std.sys.Fs.open("$dir/driver.lock", .ReadWriteCreate)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut driver, move fresh))
+        let _ = evo.store.take(driver)?
+        now.nodes[i].put("status", "\"active\"")
+        now.nodes[i].put("current_attempt", "$attempt")
+        now.nodes[i].put("updated_at", q(evo.proc.now()))
+        s.save(now)?
+    }
+
+    let dir = s.attempt(id, attempt)
+    let timeout = opts.timeout ?? config.int("per_exp_timeout", 1800)
+    let c = Ctx.new(s, config, id, node, dir, "$attempt", timeout)
+    let metric = config.text("metric")
+    let parent_node = g.nodes[g.at(parent)?].clone()
+    let parent_score = if parent == "root" { Option<f64>.None } else { parent_node.num("score") }
+    let started = evo.proc.now()
+    let state = State { path: "$dir/attempt_state.json", o: evo.json.Obj.new() }
+    let v = Verdict { records: [], failed: [], stopped: false }
+    let record = "null"
+    let stopped = false
+
+    let outcome = try evo.run.decide(c, g, guard, attempt, parent_node, parent_score, started, strategy, mut state, mut v, mut record, mut stopped)
+    if v.stopped { stopped = true }
+
+    // The outcome file has the whole story of the attempt.
+    let o = evo.json.Obj.new()
+    o.put("experiment_id", q(id))
+    o.put("attempt", "$attempt")
+    o.put("hypothesis", node.raw("hypothesis"))
+    o.put("parent_id", node.raw("parent"))
+    o.put("parent_score", evo.json.number(parent_score))
+    o.put("metric", q(metric))
+    o.put("started_at", q(started))
+    o.put("benchmark", record.clone())
+    o.put("runtime", "[]")
+    o.put("gates", evo.json.list(v.records))
+    o.put("error", "null")
+    o.put("commit", "null")
+    let code: u8 = 0
+    let line = ""
+    match outcome {
+        .Ok(d) => {
+            let score = evo.json.float(d.score.value)
+            o.put("score", score.clone())
+            let word = if d.keep { "committed" } else { "evaluated" }
+            o.put("outcome", q(word))
+            if d.keep { o.put("commit", q(d.commit)) }
+            let failed = evo.json.quoted(v.failed)
+            let _ = s.update(id) { n =>
+                n.put("status", q(word))
+                n.put("score", score.clone())
+                n.put("benchmark_result", d.score.result.clone())
+                n.put("gate_result", evo.json.boolean(v.failed.len() == 0))
+                n.put("gate_failures", failed.clone())
+                if d.keep { n.put("commit", q(d.commit)) } else { n.put("evaluated_attempts", "${n.int("evaluated_attempts", 0) + 1}") }
+            }?
+            if d.keep && parent == "root" && config.is("comparison_blocked", "true") {
+                s.configure() { x => x.put("comparison_blocked", "false"); x.drop("comparison_blocked_since") }?
+            }
+            result_file(c, .Some(d.score.value), word, if d.keep { [("commit", q(d.commit))] } else { [] })?
+            state.set("complete", word, if d.keep { [("score", score.clone()), ("commit", q(d.commit))] } else { [("score", score.clone())] })?
+            if d.keep {
+                line = "COMMITTED $id $score${delta(metric, d.score.value, parent_score)}"
+            } else {
+                let why: Vec<str> = []
+                if v.failed.len() > 0 { why.push("gate_failed=${std.text.join(v.failed, ",")}") }
+                if !evo.graph.keeps(metric, d.score.value, parent_score) { why.push("score_regressed (parent=${evo.json.number(parent_score)})") }
+                let left = if max > used + 1 { max - used - 1 } else { 0 }
+                line = "EVALUATED $id score=$score ${std.text.join(why, " ")}${if left > 0 { " ($left attempts remaining)" } else { " (no attempts remaining -- retry blocked)" }}"
+            }
+        }
+        .Err(e) => {
+            let kept = salvage(dir)
+            let score = if kept is .Some(k) { evo.json.float(k.value) } else { "null" }
+            o.put("score", score.clone())
+            o.put("outcome", "\"failed\"")
+            o.put("error", q(e.why))
+            let _ = s.update(id) { n =>
+                n.put("status", "\"failed\"")
+                n.put("error", q(e.why))
+                if kept is .Some(k) { n.put("score", score.clone()); n.put("benchmark_result", k.result.clone()) }
+            }?
+            result_file(c, if kept is .Some(k) { .Some(k.value) } else { .None }, "failed", [("error", q(e.why))])?
+            state.o.drop("benchmark_group")
+            state.set("failed", "failed", [("error", q(e.why)), ("score", score.clone())])?
+            line = "FAILED $id ${e.why}"
+            code = if stopped { STOPPED } else { 1 }
+        }
+    }
+    o.put("attempt_state", state.o.encode())
+    let patch = evo.store.read_patch("$dir/diff.patch")?
+    if patch.files.len() > 0 { o.put("change_files", evo.json.quoted(patch.files)) }
+    o.put("finished_at", q(evo.proc.now()))
+    evo.store.write_json("$dir/outcome.json", o.encode())?
+    evo.proc.say(line)
+    code
+}
+
+fn delta(metric: str, score: f64, parent: Option<f64>) -> str {
+    let .Some(p) = parent else { return "" }
+    let out = if metric == "max" { " (+" } else { " (" }
+    std.text.push_f64_ties_even(mut out, score - p, 4)
+    out.push(" vs parent)")
+    out
+}
+
+/// The part of a run that can fail and still leaves a record: every error becomes its reason.
+fn decide(c: Ctx, g: evo.graph.Graph, guard: evo.proc.Guard, attempt: u64, parent_node: evo.json.Obj, parent_score: Option<f64>, started: str, strategy: str, mut state: State, mut v: Verdict, mut record: str, mut stopped: bool) -> Decision needs { evo.proc.Host } fails { evo.proc.Fail } {
+    try { decide_inner(c, g, guard, attempt, parent_node, parent_score, started, strategy, mut state, mut v, mut record, mut stopped)? } catch {
+        evo.proc.Fail { why } => fail no(why)
+        std.sys.IoError { kind, path } => fail no("${std.sys.IoError { kind, path }}")
+    }
+}
+
+fn decide_inner(c: Ctx, g: evo.graph.Graph, guard: evo.proc.Guard, attempt: u64, parent_node: evo.json.Obj, parent_score: Option<f64>, started: str, strategy: str, mut state: State, mut v: Verdict, mut record: str, mut stopped: bool) -> Decision needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    state.set("initializing", "running", [("experiment_id", q(c.id)), ("attempt", "$attempt"), ("started_at", q(started)), ("pid", "${std.sys.Process.pid()}"), ("checkpoint_dir", q("${c.dir}/checkpoints")), ("remote_checkpoint_dir", "null")])?
+    let base = if c.node.text("parent") == "root" { c.node.text("commit") } else { parent_node.text("commit") }
+    evo.store.write_diff(c.worktree, base, strategy == "all", c.config, "${c.dir}/diff.patch")?
+    let gates = c.gates(g, c.node.text("parent"))?
+    if gates.any({ x => x.pre }) {
+        state.set("pre_gates", "running", [])?
+        c.run_gates(gates, true, true, guard, mut v)?
+        if v.failed.len() > 0 {
+            evo.proc.say("PRE_GATE_FAILED ${std.text.join(v.failed, " ")}")
+            fail no("pre_gate_failed:${std.text.join(v.failed, ",")}")
+        }
+    }
+    state.set("benchmark", "running", [])?
+    let score = c.benchmark(guard, mut record, mut stopped, false) { pid =>
+        // `abort --force` needs to know what to stop when we can't do it ourselves.
+        state.set("benchmark", "running", [("benchmark_group", "$pid")]) ?? ()
+    }?
+    state.o.drop("benchmark_group")
+    state.set("gates", "running", [("score", evo.json.float(score.value))])?
+    c.run_gates(gates, false, true, guard, mut v)?
+    if v.failed.len() > 0 { evo.proc.say("GATE_FAILED ${std.text.join(v.failed, " ")}") }
+    state.set("gates", "completed", [("gate_failures", evo.json.quoted(v.failed))])?
+    let keep = v.failed.len() == 0 && evo.graph.keeps(c.config.text("metric"), score.value, parent_score)
+    let hash = ""
+    if keep {
+        state.set("commit", "running", [])?
+        hash = commit(c.worktree, c.id, c.node.text("hypothesis"), strategy)?
+        anchor(c.s, c.id, hash)?
+    }
+    Decision { score, keep, commit: hash }
+}
+
+/// A new numbered folder for a check.
+fn check_dir(s: evo.store.Space, id: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = "${s.experiment(id)}/checks"
+    std.sys.Fs.make_dir_all(base)?
+    let n: u64 = 0
+    for e in std.sys.Fs.list(base)? { n = std.num.max(n, std.num.parse_u64(e.name) ?? 0) }
+    while true {
+        n += 1
+        try { std.sys.Fs.create_dir_mode("$base/${evo.store.padded(n, 3)}", 0x1ff)?; break } catch {
+            std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path } }
+        }
+    }
+    (n, "$base/${evo.store.padded(n, 3)}")
+}
+
+fn check_record(id: str, n: u64, status: str, started: str, gates: Vec<str>, error: Option<str>) -> evo.json.Obj needs { std.sys.Clock } {
+    let r = evo.json.Obj.new()
+    r.put("experiment_id", q(id))
+    r.put("check", "$n")
+    r.put("status", q(status))
+    r.put("started_at", q(started))
+    r.put("finished_at", q(evo.proc.now()))
+    r.put("gates", evo.json.list(gates))
+    r.put("runtime", "[]")
+    r.put("error", evo.json.quote_some(error))
+    r
+}
+
+/// Runs everything without changing the experiment.
+pub fn check(s: evo.store.Space, id: str, timeout: Option<u64>, guard: evo.proc.Guard) -> u8 needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    s.refuse_unsupported(config)?
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    if node.empty("worktree") { fail no("$id has no worktree to check") }
+    let at = check_dir(s, id)?
+    let dir = at.1.clone()
+    std.sys.Fs.make_dir_all("$dir/traces")?
+    std.sys.Fs.make_dir_all("$dir/checkpoints")?
+    let c = Ctx.new(s, config, id, node, dir, "check-${evo.store.padded(at.0, 3)}", timeout ?? config.int("per_exp_timeout", 1800))
+    let started = evo.proc.now()
+    let v = Verdict { records: [], failed: [], stopped: false }
+    let record = "null"
+    let stopped = false
+    let seen: Option<f64> = .None
+    let error: Option<str> = .None
+    try {
+        let gates = c.gates(g, node.text("parent"))?
+        c.run_gates(gates, true, false, guard, mut v)?
+        if v.failed.len() > 0 { fail no("pre_gate_failed:${std.text.join(v.failed, ",")}") }
+        let score = c.benchmark(guard, mut record, mut stopped, true, { _ => () })?
+        seen = .Some(score.value)
+        c.run_gates(gates, false, false, guard, mut v)?
+        if v.failed.len() > 0 { fail no("gate_failed:${std.text.join(v.failed, ",")}") }
+    } catch {
+        evo.proc.Fail { why } => { error = .Some(why) }
+        std.sys.IoError { kind, path } => { error = .Some("${std.sys.IoError { kind, path }}") }
+    }
+    let r = check_record(id, at.0, if error.is_none() { "passed" } else { "failed" }, started, v.records, error)
+    r.put("score", evo.json.number(seen))
+    r.put("benchmark", record)
+    evo.store.write_json("$dir/check.json", r.encode())?
+    if error is .Some(why) {
+        evo.proc.say("CHECK_FAILED $id $why artifacts=$dir")
+        return if stopped || v.stopped { STOPPED } else { 1 }
+    }
+    evo.proc.say("CHECK_PASSED $id score=${evo.json.number(seen)} artifacts=$dir")
+    0
+}
+
+/// Runs only the gates that children of `id` would have to pass, on its worktree.
+pub fn check_gates(s: evo.store.Space, id: str, timeout: u64, guard: evo.proc.Guard) -> u8 needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    s.refuse_unsupported(config)?
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    if node.empty("worktree") { fail no("$id has no worktree to check gates against") }
+    let at = check_dir(s, id)?
+    std.sys.Fs.make_dir_all("${at.1}/gates")?
+    let c = Ctx.new(s, config, id, node, "${at.1}/gates", "", timeout)
+    c.log_prefix = ""
+    let started = evo.proc.now()
+    let v = Verdict { records: [], failed: [], stopped: false }
+    let error: Option<str> = .None
+    let gates = c.gates(g, id)?
+    try {
+        for x in mut gates { x.pre = false }
+        c.run_gates(gates, false, false, guard, mut v)?
+        if v.failed.len() > 0 { error = .Some("gate_failed:${std.text.join(v.failed, ",")}") }
+    } catch {
+        evo.proc.Fail { why } => { error = .Some(why) }
+        std.sys.IoError { kind, path } => { error = .Some("${std.sys.IoError { kind, path }}") }
+    }
+    let r = check_record(id, at.0, if error.is_none() { "passed" } else { "failed" }, started, v.records, error)
+    r.put("kind", "\"gate\"")
+    evo.store.write_json("${at.1}/gate_check.json", r.encode())?
+    if error is .Some(why) {
+        evo.proc.say("GATE_CHECK_FAILED $id ${if v.failed.len() > 0 { std.text.join(v.failed, " ") } else { why.clone() }} artifacts=${at.1}")
+        return if v.stopped { STOPPED } else { 1 }
+    }
+    evo.proc.say("GATE_CHECK_PASSED $id ${if gates.len() == 0 { "no" } else { "${gates.len()}" }} gates artifacts=${at.1}")
+    0
+}
+
+fn why(json: str) -> str { try { let _ = score_of(std.bytes.of_str(json), "x")?; "" } catch { evo.proc.Fail { why } => why } }
+
+test "scores" {
+    let s = score_of(b"{\"score\": 3, \"b\": 1.50}", "x")?
+    assert s.value == 3.0 && s.result == "{\"b\":1.5,\"score\":3}"
+    assert score_of(b"{\"score\": \" 0.5 \"}", "x")?.value == 0.5
+    assert why("[1]") == "x missing 'score' field"
+    assert why("{}") == "x missing 'score' field"
+    assert why("{\"score\": null}") == "x 'score' is not a number: null"
+    assert why("{\"score\": 1e999}").contains("finite")
+    assert why("{\"score\": NaN}").contains("not valid JSON")
+}
+
+test "output that is not a result" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("evo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let log = "${t.path()}/log"
+        for x in [("", "Benchmark output was empty"), (" \n\t", "Benchmark output was empty"), ("no\nway", "Benchmark stdout is not a single JSON object; got: 'no\\nway'"), ("{\"score\": 1} x", "Benchmark stdout is not a single JSON object; got: '{\"score\": 1} x'")] {
+            std.sys.write_text(log, x.0)?
+            let got = try { let _ = read_score("${t.path()}/none", log)?; "" } catch { evo.proc.Fail { why } => why, std.sys.IoError { .. } => "io" }
+            assert got == x.1
+        }
+        std.sys.write_text(log, "\n {\"score\": 2.5}\n")?
+        assert read_score("${t.path()}/none", log)?.value == 2.5
+    }
+}
+
+test "deltas and rounding" {
+    assert delta("max", 2.5, .Some(2.0)) == " (+0.5000 vs parent)"
+    assert delta("min", 1.0, .Some(2.0)) == " (-1.0000 vs parent)"
+    assert delta("max", 1.0, .None) == ""
+    assert rounded(2.0 / 3.0, 4) == 0.6667
+}

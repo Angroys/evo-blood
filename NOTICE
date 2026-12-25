@@ -1,0 +1,7 @@
+evo
+Copyright 2026 evo-hq
+
+This product includes software developed by evo contributors.
+
+evo-blood is a rewrite in Blood of the local part of evo (https://github.com/evo-hq/evo).
+Its file formats, messages and rules follow the original; the source code is new.
