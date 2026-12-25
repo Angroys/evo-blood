@@ -1,0 +1,321 @@
+/// JSON kept as text: an object is a list of keys and of compact raw values, so a large experiment
+/// tree stays small in memory and fields that this tool doesn't know survive.
+/// Text comes out the way Python's `json.dumps` writes it, which keeps the files interchangeable
+/// with the original's.
+namespace evo.json
+
+pub struct Obj { pub keys: Vec<str>, pub vals: Vec<str> }
+
+const STYLE: std.json.PutStrOptions = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, STYLE)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn quote_some(s: Option<str>) -> str { if s is .Some(t) { quote(t) } else { "null" } }
+
+pub fn number(x: Option<f64>) -> str { if x is .Some(n) { float(n) } else { "null" } }
+
+pub fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// `x` as Python prints it: `1.0`, `1e-07`, `1e+16`.
+pub fn float(x: f64) -> str {
+    let short = "$x"
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let i: u64 = 0
+    let negative = short.starts_with("-")
+    if negative { i = 1 }
+    while i < short.len() && short.byte(i) != 'e' {
+        if short.byte(i) == '.' { seen_point = true } else {
+            digits.push(short[i..i + 1])
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    if i < short.len() {
+        let exponent = short[i + 1..].clone()
+        point += std.num.parse_i64(exponent.replace("+", "")) ?? 0
+    }
+    // The value is 0.DIGITS times ten to the `point`.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1; point -= 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == '0' { to -= 1 }
+    let d = digits[from..to].clone()
+    let out = if negative { "-" } else { "" }
+    if d == "0" { out.push("0.0"); return out }
+    if point > 16 || point < 0 - 3 {
+        out.push(d[0..1])
+        if d.len() > 1 { out.push("."); out.push(d[1..]) }
+        let e = point - 1
+        let size = if e < 0 { 0 - e } else { e }
+        out.push(if e < 0 { "e-" } else { "e+" })
+        if size < 10 { out.push("0") }
+        out.push_i64(size)
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(d)
+    } else {
+        let p = point.to_u64()
+        if d.len() <= p {
+            out.push(d)
+            for _ in 0..p - d.len() { out.push("0") }
+            out.push(".0")
+        } else { out.push(d[0..p]); out.push("."); out.push(d[p..]) }
+    }
+    out
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// The end of the string that starts at `at`.
+fn string_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, b.len())
+}
+
+/// Valid JSON without the space between its parts.
+pub fn compact(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(if b.len() < 24 { b.len() } else { b.len() / 2 })
+    let i: u64 = 0
+    while i < b.len() {
+        if blank(b[i]) { i += 1; continue }
+        let from = i
+        if b[i] == '"' { i = string_end(b, i) } else {
+            while i < b.len() && !blank(b[i]) && b[i] != '"' { i += 1 }
+        }
+        out.push_bytes(b[from..i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// Appends compact JSON with an indent of two, as if it stood `depth` levels deep.
+pub fn pretty(b: [u8], depth: u64, mut out: std.bytes.Bytes) {
+    let deep = depth
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            let end = string_end(b, i)
+            out.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+        if c == '{' || c == '[' {
+            out.push_byte(c)
+            if i + 1 < b.len() && (b[i + 1] == '}' || b[i + 1] == ']') { i += 1; out.push_byte(b[i]) } else { deep += 1; line(mut out, deep) }
+        } else if c == '}' || c == ']' { deep -= 1; line(mut out, deep); out.push_byte(c) }
+        else if c == ',' { out.push_byte(c); line(mut out, deep) }
+        else if c == ':' { out.push_str(": ") }
+        else { out.push_byte(c) }
+        i += 1
+    }
+}
+
+pub fn Obj.new() -> Obj { Obj { keys: [], vals: [] } }
+
+pub fn Obj.read(c: std.json.Cursor) -> Obj fails { std.json.Bad } {
+    let it = c
+    let o = Obj.new()
+    while it.next_field()? is .Some(f) {
+        o.keys.push(f.key_str()?)
+        o.vals.push(compact(f.value.raw()?))
+    }
+    o
+}
+
+pub fn Obj.parse(b: [u8]) -> Obj fails { std.json.Bad } { Obj.read(std.json.Cursor.new(b))? }
+
+fn Obj.find(o: Obj, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// The raw value; `null` when there is none.
+pub fn Obj.raw(o: Obj, key: str) -> str { if o.find(key) is .Some(i) { o.vals[i].clone() } else { "null" } }
+
+pub fn Obj.has(o: Obj, key: str) -> bool { o.find(key).is_some() }
+
+/// Whether the raw value is exactly `raw`, without a copy.
+pub fn Obj.is(o: Obj, key: str, raw: str) -> bool { if o.find(key) is .Some(i) { o.vals[i] == raw } else { false } }
+
+pub fn Obj.empty(o: Obj, key: str) -> bool {
+    if o.find(key) is .Some(i) { o.vals[i] == "null" || o.vals[i] == "\"\"" || o.vals[i] == "[]" || o.vals[i] == "{}" } else { true }
+}
+
+/// A text value; empty when it is missing or something else.
+pub fn Obj.text(o: Obj, key: str) -> str { if o.find(key) is .Some(i) { unquote(o.vals[i]) } else { "" } }
+
+pub fn Obj.some(o: Obj, key: str) -> Option<str> {
+    if o.empty(key) { .None } else { .Some(o.text(key)) }
+}
+
+pub fn Obj.num(o: Obj, key: str) -> Option<f64> {
+    if o.find(key) is .Some(i) { try { .Some(std.num.parse_f64(o.vals[i])?) } catch { _ => .None } } else { .None }
+}
+
+pub fn Obj.int(o: Obj, key: str, fallback: u64) -> u64 {
+    if o.find(key) is .Some(i) { std.num.parse_u64(o.vals[i]) ?? fallback } else { fallback }
+}
+
+/// Sets `key`, in alphabetical order when it is new.
+pub fn Obj.put(mut o: Obj, key: str, move raw: str) {
+    let at: u64 = 0
+    while at < o.keys.len() && o.keys[at] < key { at += 1 }
+    if at < o.keys.len() && o.keys[at] == key { o.vals[at] = raw; return }
+    o.keys.insert(at, key.clone()) ?? ()
+    o.vals.insert(at, raw) ?? ()
+}
+
+/// Adds `key` at the end.
+pub fn Obj.add(mut o: Obj, key: str, move raw: str) { o.keys.push(key.clone()); o.vals.push(raw) }
+
+pub fn Obj.drop(mut o: Obj, key: str) {
+    if o.find(key) is .Some(i) { let _ = o.keys.try_remove(i); let _ = o.vals.try_remove(i) }
+}
+
+pub fn Obj.encode(o: Obj) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..o.keys.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_with(mut out, o.keys[i], STYLE)
+        out.push_byte(':')
+        out.push_str(o.vals[i])
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn unquote(raw: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(raw)).as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+/// The raw values in a raw list.
+pub fn items(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let c = std.json.Cursor.new(bytes)
+        if c.kind()? is .Array { while c.next_elem()? is .Some(e) { out.push(compact(e.raw()?)) } }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+pub fn objects(raw: str) -> Vec<Obj> {
+    let out: Vec<Obj> = []
+    for r in items(raw) { try { out.push(Obj.parse(std.bytes.of_str(r))?) } catch { std.json.Bad { .. } => {} } }
+    out
+}
+
+pub fn texts(raw: str) -> Vec<str> { [unquote(r) for r in items(raw)] }
+
+pub fn list(raws: Vec<str>) -> str { "[${std.text.join(raws, ",")}]" }
+
+pub fn quoted(texts: Vec<str>) -> str { list([quote(t) for t in texts]) }
+
+pub fn append(raw: str, item: str) -> str {
+    let all = items(raw)
+    all.push(item.clone())
+    list(all)
+}
+
+fn write_sorted(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(boolean(value)),
+        .Number { value } => out.push_str(number_text(value.text)),
+        .Str { value } => std.json.push_str_with(mut out, value, STYLE),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_sorted(items.get(i), mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0..keys.len()]
+            order.sort_by { a, b => if keys.get(a) == keys.get(b) { a.cmp(b) } else { keys.get(a).cmp(keys.get(b)) } }
+            out.push_byte('{')
+            let first = true
+            for n in 0..order.len() {
+                let i = order[n]
+                // Of a repeated key the last one counts.
+                if n + 1 < order.len() && keys.get(order[n + 1]) == keys.get(i) { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str_with(mut out, keys.get(i), STYLE)
+                out.push_byte(':')
+                write_sorted(values.get(i), mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+fn number_text(t: str) -> str {
+    if t == "-0" { return "0" }
+    if !t.contains(".") && !t.contains("e") && !t.contains("E") { return t.clone() }
+    let x = std.num.parse_f64(t) ?? 0.0
+    if std.f64.is_finite(x) { float(x) } else { t.clone() }
+}
+
+/// Any JSON with sorted keys and Python's number format.
+pub fn canonical(b: [u8]) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse_bytes(b)?
+    let out = std.bytes.Bytes.new()
+    write_sorted(v, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "numbers print as in Python" {
+    let cases: Vec<(f64, str)> = [(1.0, "1.0"), (0.5, "0.5"), (100.0, "100.0"), (1e16, "1e+16"), (1e15, "1000000000000000.0"),
+        (0.0001, "0.0001"), (0.00001, "1e-05"), (1.5e-7, "1.5e-07"), (1.25e300, "1.25e+300"), (0.0, "0.0"),
+        (123456.789, "123456.789"), (9999999999999998.0, "9999999999999998.0"), (12345678901234567890.0, "1.2345678901234567e+19")]
+    for c in cases { assert float(c.0) == c.1 }
+    assert float(0.0 - 2.5) == "-2.5"
+}
+
+test "objects keep unknown fields and sort new ones" {
+    let o = Obj.parse(b"{ \"b\" : [1, {\"x\" : \"a , b\"}],\n \"d\": null }")?
+    assert o.raw("b") == "[1,{\"x\":\"a , b\"}]"
+    o.put("c", "2.5")
+    o.put("a", quote("é\x7f\"\n"))
+    assert o.encode() == r#"{"a":"\u00e9\u007f\"\n","b":[1,{"x":"a , b"}],"c":2.5,"d":null}"#
+    assert o.text("a") == "é\x7f\"\n"
+    assert (o.num("c") ?? 0.0) == 2.5
+    assert o.num("d").is_none() && o.empty("d") && o.empty("zz") && o.raw("zz") == "null"
+    o.drop("b")
+    assert !o.has("b") && o.keys.len() == 3
+}
+
+test "indents" {
+    let out = std.bytes.Bytes.new()
+    pretty(b"{\"a\":[1,2],\"b\":{},\"c\":[],\"d\":\"{,:\\\"}\"}", 0, mut out)
+    assert out.to_str()? == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": [],\n  \"d\": \"{,:\\\"}\"\n}"
+}
+
+test "canonical form" {
+    assert canonical(b" {\"b\": 1.50, \"a\": [1E2, -0, 7, true], \"b\": 2} ")? == "{\"a\":[100.0,0,7,true],\"b\":2}"
+    assert (try canonical(b"{\"a\": NaN}")).is_err()
+    assert (try canonical(b"{} x")).is_err()
+}
+
+test "lists" {
+    assert append("[]", "1") == "[1]"
+    assert append("[{\"a\": 1}]", quote("x")) == "[{\"a\":1},\"x\"]"
+    assert texts("[\"a\", \"b\"]") == ["a", "b"]
+    assert items("null").len() == 0
+}

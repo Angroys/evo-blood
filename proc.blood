@@ -1,0 +1,181 @@
+/// Child processes, git, files and the clock.
+namespace evo.proc
+
+/// All that this program may touch. There is no network in it.
+pub layer Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Signals.Live }
+
+/// Why a command could not do its work.
+@derive(Show)
+pub struct Fail { pub why: str }
+
+pub struct Done { pub code: i64, pub out: std.bytes.Bytes, pub err: std.bytes.Bytes }
+
+pub fn Done.text(d: Done) -> str { std.text.from_utf8_lossy(d.out) }
+
+/// The exit status, or minus the signal's number.
+fn code_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => 1
+    }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Prints compact JSON with indentation.
+pub fn show(raw: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    evo.json.pretty(std.bytes.of_str(raw), 0, mut out)
+    out.push_byte('\n')
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn stamp_of(t: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(t)
+    "${text[0..19].clone()}+00:00"
+}
+
+pub fn now() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
+
+pub fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Runs git in `dir` and keeps its output. Never waits for input.
+pub fn git(dir: str, args: Vec<str>) -> Done needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("git")
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    while (child.read_stdout_some(mut out) ?? 0) > 0 {}
+    while (child.read_stderr_some(mut err) ?? 0) > 0 {}
+    Done { code: code_of(child.close_exit()?), out, err }
+}
+
+/// The trimmed output of a git command that has to work.
+pub fn git_text(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let d = git(dir, args)?
+    if d.code != 0 { fail Fail { why: "git ${args[0]} failed: ${std.text.from_utf8_lossy(d.err).trim()}" } }
+    d.text().trim().clone()
+}
+
+/// Sends git's output straight to a file, so its size doesn't matter.
+pub fn git_file(dir: str, args: Vec<str>, path: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let c = std.sys.command("git")
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: path.clone() }, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let err = std.bytes.Bytes.new()
+    while (child.read_stderr_some(mut err) ?? 0) > 0 {}
+    if code_of(child.close_exit()?) != 0 { fail Fail { why: "git ${args[0]} failed: ${std.text.from_utf8_lossy(err).trim()}" } }
+}
+
+/// Catches the signals that would otherwise end us and leave a benchmark behind.
+pub linear struct Guard { watcher: std.sys.SignalWatcher }
+
+pub fn Guard.open() -> Guard needs { std.sys.Signals } fails { std.sys.IoError } {
+    Guard { watcher: std.sys.Signals.open([.Int, .Term, .Hup, .Quit])? }
+}
+
+pub fn Guard.close(move g: Guard) needs { std.sys.Signals } {
+    let Guard { watcher } = move g
+    try { watcher.close()? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn Guard.signal(g: Guard) -> i32 needs { std.sys.Signals } {
+    let got = try { std.sys.Signals.try_recv(g.watcher)? } catch { std.sys.IoError { .. } => .None }
+    if got is .Some(s) { s.number() } else { 0 }
+}
+
+pub struct Job {
+    pub command: str
+    pub dir: str
+    pub env: Vec<str>
+    /// Seconds.
+    pub timeout: u64
+    pub out: str
+    /// The same path as `out` puts both streams in one file.
+    pub err: str
+}
+
+@derive(Copy)
+pub struct Ended {
+    pub code: i64
+    pub timed_out: bool
+    /// The signal that told us to stop, or 0.
+    pub signal: i32
+}
+
+const MS: u64 = 1_000_000
+
+/// Runs a shell command with its output going to files. When time is up, or when we are told to
+/// stop, everything the command started is stopped with it.
+pub fn shell(job: Job, guard: Guard, started: u32 -> () from { started }) -> Ended needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", job.command.clone()]
+    c.cwd = job.dir.clone()
+    c.env = .Some(job.env.clone())
+    let err: std.sys.Stream = if job.err == job.out { .MergeStdout } else { .File { path: job.err.clone() } }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: job.out.clone() }, stderr: err, own_group: true, reset_sigpipe: true })?
+    started(child.pid())
+    let from = std.sys.Clock.now()
+    let limit = job.timeout * 1000 * MS
+    while true {
+        let spent = std.sys.Clock.now() - from
+        let signal = guard.signal()
+        if spent >= limit || signal != 0 {
+            child.abort()
+            return Ended { code: 0, timed_out: signal == 0, signal }
+        }
+        let done = try { child.wait_within(std.num.min(limit - spent, 200 * MS))? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if done is .Some(_) { break }
+    }
+    Ended { code: code_of(child.close_exit()?), timed_out: false, signal: 0 }
+}
+
+/// `KEY=VALUE` for a child, without variables that start with one of `drop`.
+pub fn environment(drop: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let skip = false
+        for d in drop { if kv.0.starts_with(d) { skip = true } }
+        if !skip { out.push("${kv.0}=${kv.1}") }
+    }
+    out
+}
+
+pub fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    match try std.sys.Process.kill(pid, 0) {
+        .Ok(_) => true
+        .Err(e) => e.code == std.os.EPERM
+    }
+}
+
+test "timestamps" {
+    assert stamp_of(std.time.Timestamp { ns: 1_500_000_000_123_000_000 }) == "2017-07-14T02:40:00+00:00"
+}
+
+test "runs, times out and reports signals" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("evo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let g = Guard.open()?
+        defer g.close()
+        let job = Job { command: "echo hi; echo no >&2; exit 3", dir: dir.clone(), env: environment([]), timeout: 20, out: "$dir/o", err: "$dir/o" }
+        let e = shell(job, g, { _ => () })?
+        assert e.code == 3 && !e.timed_out
+        assert std.sys.Fs.read_text("$dir/o")? == "hi\nno\n"
+        job.command = "kill -TERM $$$$"
+        assert shell(job, g, { _ => () })?.code == 0 - 15
+        job.command = "(sleep 2; echo late > '$dir/late') & sleep 30"
+        job.timeout = 1
+        assert shell(job, g, { _ => () })?.timed_out
+        pause(1500)
+        assert !std.sys.Fs.exists("$dir/late")?
+    }
+}

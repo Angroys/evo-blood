@@ -1,0 +1,243 @@
+/// The `.evo` folder: `meta.json` names the active run, and each run has a configuration, the
+/// experiment tree, notes, one folder per experiment and one git worktree per experiment.
+namespace evo.store
+
+pub struct Space {
+    /// The repository.
+    pub root: str
+    /// `.evo` in it.
+    pub evo: str
+    /// The active run's folder; empty before `init`.
+    pub dir: str
+    pub run: str
+}
+
+fn no(why: str) -> evo.proc.Fail { evo.proc.Fail { why: why.clone() } }
+
+/// Inside an experiment's worktree, commands work on the repository that owns it.
+fn owner(top: str) -> str {
+    try {
+        let at = top.find("/.evo/run_")?
+        let tail = top[at..].clone()
+        if tail.contains("/worktrees/") { top[0..at].clone() } else { top.clone() }
+    } catch { _ => top.clone() }
+}
+
+/// The repository that holds the current folder.
+fn find_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    let here = std.sys.Fs.resolve(".")?
+    if std.sys.Env.var("GIT_DIR").is_none() && std.sys.Env.var("GIT_WORK_TREE").is_none() {
+        let dir = here.clone()
+        while true {
+            if std.sys.Fs.exists(std.path.join(dir, ".git"))? { return owner(dir) }
+            dir = try { std.path.parent(dir)? } catch { _ => break }
+        }
+        fail no("not a git repository: $here")
+    }
+    owner(evo.proc.git_text(here, ["rev-parse", "--show-toplevel"])?)
+}
+
+pub fn read_json(path: str) -> evo.json.Obj needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return evo.json.Obj.new() }
+    let bytes = std.sys.Fs.read(path)?
+    try { evo.json.Obj.parse(bytes)? } catch { e => fail no("$path is not valid JSON: $e") }
+}
+
+pub fn write_json(path: str, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    evo.json.pretty(std.bytes.of_str(raw), 0, mut out)
+    out.push_byte('\n')
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+pub fn Space.open() -> Space needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    let root = find_root()?
+    let evo = "$root/.evo"
+    let run = read_json("$evo/meta.json")?.text("active")
+    Space { dir: if run.len() > 0 { "$evo/$run" } else { "" }, root, evo, run }
+}
+
+/// Waits for our turn to change `name`; closing the answer ends it.
+pub fn Space.lock(s: Space, name: str) -> std.os.Fd from {} needs { std.sys.Fs, std.sys.Clock } fails { evo.proc.Fail, std.sys.IoError } {
+    let fd = std.sys.Fs.open("${s.dir}/$name.lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    for _ in 0..3000 {
+        if take(fd)? { return fd }
+        evo.proc.pause(20)
+    }
+    fail no("Timed out acquiring lock: ${s.dir}/$name.lock")
+}
+
+/// Takes the lock on an open file if nobody has it.
+pub fn take(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { kind, path } => if kind is .WouldBlock { false } else { fail std.sys.IoError { kind, path } } }
+}
+
+pub fn Space.config(s: Space) -> evo.json.Obj needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let c = if s.dir.len() > 0 { read_json("${s.dir}/config.json")? } else { evo.json.Obj.new() }
+    if c.keys.len() == 0 { fail no("workspace is not initialized; run `evo-blood init ...` first") }
+    c
+}
+
+/// Settings of the original that change how a benchmark runs and that we don't have. Ignoring
+/// them would give wrong scores.
+pub fn Space.refuse_unsupported(s: Space, c: evo.json.Obj) needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let backend = c.text("execution_backend")
+    if backend.len() > 0 && backend != "worktree" { fail no("this workspace runs on the '$backend' backend; only 'worktree' is supported") }
+    if !c.empty("runtime") { fail no("this workspace has runtime hooks or a command prefix, which are not supported") }
+    if !c.empty("runtime_env") {
+        let env = try { evo.json.Obj.parse(std.bytes.of_str(c.raw("runtime_env")))? } catch { _ => evo.json.Obj.new() }
+        if !env.empty("dotenv") || env.is("inherit_shell", "false") { fail no("this workspace configures its environment with `evo env`, which is not supported") }
+    }
+    let vars = read_json("${s.dir}/runtime_env_values.json")?
+    if !vars.empty("variables") { fail no("this workspace has stored environment variables, which are not supported") }
+}
+
+pub fn Space.graph(s: Space) -> evo.graph.Graph needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let path = "${s.dir}/graph.json"
+    if s.dir.len() == 0 || !std.sys.Fs.exists(path)? { fail no("workspace is not initialized; run `evo-blood init ...` first") }
+    let bytes = std.sys.Fs.read(path)?
+    try { evo.graph.Graph.parse(bytes)? } catch { e => fail no("$path is not valid JSON: $e") }
+}
+
+/// Only while holding the lock on `graph.json`.
+pub fn Space.save(s: Space, g: evo.graph.Graph) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    g.write(mut out)
+    std.sys.Fs.write_atomic("${s.dir}/graph.json", out)?
+}
+
+/// Changes one node on disk, starting from what is there now.
+pub fn Space.update(s: Space, id: str, change: (mut evo.json.Obj) -> () from { change }) -> evo.json.Obj needs { std.sys.Fs, std.sys.Clock } fails { evo.proc.Fail, std.sys.IoError } {
+    let lock = s.lock("graph.json")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let g = s.graph()?
+    let i = g.at(id)?
+    change(mut g.nodes[i])
+    g.nodes[i].put("updated_at", evo.json.quote(evo.proc.now()))
+    s.save(g)?
+    g.nodes[i].clone()
+}
+
+/// Adds an entry to a list in one of the run's files.
+pub fn Space.append(s: Space, file: str, key: str, entry: str) needs { std.sys.Fs, std.sys.Clock } fails { evo.proc.Fail, std.sys.IoError } {
+    let lock = s.lock(file)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let o = read_json("${s.dir}/$file")?
+    o.put(key, evo.json.append(if o.has(key) { o.raw(key) } else { "[]" }, entry))
+    write_json("${s.dir}/$file", o.encode())?
+}
+
+/// Changes the configuration on disk.
+pub fn Space.configure(s: Space, change: (mut evo.json.Obj) -> () from { change }) needs { std.sys.Fs, std.sys.Clock } fails { evo.proc.Fail, std.sys.IoError } {
+    let lock = s.lock("config.json")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let c = s.config()?
+    change(mut c)
+    write_json("${s.dir}/config.json", c.encode())?
+}
+
+pub fn Space.experiment(s: Space, id: str) -> str { "${s.dir}/experiments/$id" }
+
+pub fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    if digits.len() < width { for _ in 0..width - digits.len() { out.push("0") } }
+    out.push(digits)
+    out
+}
+
+pub fn Space.attempt(s: Space, id: str, n: u64) -> str { "${s.experiment(id)}/attempts/${padded(n, 3)}" }
+
+/// Which files a patch leaves out, as in the original: large training output.
+const LEFT_OUT: [str; 9] = ["**/*.safetensors", "**/*.bin", "**/*.pt", "**/optimizer.pt", "**/scheduler.pt", "**/rng_state.pth", "**/training_args.bin", "**/tokenizer.json", "**/checkpoint-*/**"]
+
+/// Writes what changed in a worktree since `base`. New files are included when `new_files` is set.
+pub fn write_diff(worktree: str, base: str, new_files: bool, c: evo.json.Obj, path: str) needs { std.sys.Process } fails { evo.proc.Fail, std.sys.IoError } {
+    if new_files { let _ = evo.proc.git_text(worktree, ["add", "--all", "--intent-to-add"])? }
+    let args: Vec<str> = ["diff", base.clone(), "--"]
+    if c.has("diff_exclude_patterns") {
+        for p in evo.json.texts(c.raw("diff_exclude_patterns")) { args.push(":(exclude,glob)$p") }
+    } else { for p in LEFT_OUT { args.push(":(exclude,glob)$p") } }
+    // Our own copy of the notes is not part of the change.
+    args.push(":(exclude).evo/project.md")
+    evo.proc.git_file(worktree, args, path)?
+}
+
+pub struct Patch { pub files: Vec<str>, pub added: u64, pub removed: u64 }
+
+/// Which files a patch touches and how many lines it adds and removes. Reads in pieces.
+pub fn read_patch(path: str) -> Patch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = Patch { files: [], added: 0, removed: 0 }
+    if !std.sys.Fs.exists(path)? { return p }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    // Only the start of a line matters, and a long one is not kept.
+    let line = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        let b = buf.view_of()
+        let from: u64 = 0
+        while from < b.len() {
+            let end = from
+            while end < b.len() && b[end] != '\n' { end += 1 }
+            if line.len() < 8192 { line.push_bytes(b[from..std.num.min(end, from + 8192)]) }
+            if end < b.len() { p.count(line); line.clear() }
+            from = end + 1
+        }
+    }
+    p.count(line)
+    p
+}
+
+fn Patch.count(mut p: Patch, line: [u8]) {
+    if line.len() == 0 { return }
+    if line[0] == '+' { if !line.starts_with(b"+++") { p.added += 1 } }
+    else if line[0] == '-' { if !line.starts_with(b"---") { p.removed += 1 } }
+    else if line.starts_with(b"diff --git ") {
+        let parts = std.text.from_utf8_lossy(line).split(" ")
+        if parts.len() >= 4 { p.files.push(if parts[3].starts_with("b/") { parts[3][2..].clone() } else { parts[3].clone() }) }
+    }
+}
+
+test "worktrees belong to their repository" {
+    assert owner("/a/b/.evo/run_0000/worktrees/exp_0001") == "/a/b"
+    assert owner("/a/b") == "/a/b"
+    assert owner("/a/.evo/run_x") == "/a/.evo/run_x"
+}
+
+test "numbers in names" {
+    assert padded(7, 3) == "007" && padded(12345, 4) == "12345"
+}
+
+test "patches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("evo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/p"
+        assert read_patch(path)?.files.len() == 0
+        std.sys.write_text(path, "diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c\ndiff --git a/d/y b/d/y\n--- a/d/y\n+++ /dev/null\n-z")?
+        let p = read_patch(path)?
+        assert p.files == ["x", "d/y"] && p.added == 2 && p.removed == 2
+    }
+}
+
+test "a lock keeps others out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("evo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = Space { root: "", evo: "", dir: t.path(), run: "" }
+        let b = std.sys.Fs.open("${s.dir}/x.lock", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move b)
+        let free = false
+        {
+            let a = s.lock("x")?
+            defer std.sys.Fs.close_quiet(move a)
+            free = take(b)?
+        }
+        assert !free
+        assert take(b)?
+    }
+}

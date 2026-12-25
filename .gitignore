@@ -1,0 +1,8 @@
+.blood/
+/evo-blood
+/e2e-tests
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

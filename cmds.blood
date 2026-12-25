@@ -1,0 +1,713 @@
+/// The commands that look at the experiment tree or change it without running anything.
+namespace evo.cmds
+
+fn no(why: str) -> evo.proc.Fail { evo.proc.Fail { why: why.clone() } }
+
+fn q(s: str) -> str { evo.json.quote(s) }
+
+/// The time a file or note was written, for an entry.
+fn stamp() -> str needs { std.sys.Clock } { q(evo.proc.now()) }
+
+fn root_dirs(s: evo.store.Space) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${s.dir}/worktrees")?
+    std.sys.Fs.make_dir_all("${s.dir}/experiments")?
+}
+
+pub struct Setup { pub target: str, pub benchmark: str, pub metric: str, pub gate: str, pub host: str, pub strategy: str, pub name: str, pub timeout: u64 }
+
+pub fn init(o: Setup) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let s = evo.store.Space.open()?
+    let _ = evo.proc.git_text(s.root, ["rev-parse", "--verify", "HEAD"])?
+    std.sys.Fs.make_dir_all(s.evo)?
+    let meta = evo.store.read_json("${s.evo}/meta.json")?
+    let next = meta.int("next_run", 0)
+    s.run = "run_${evo.store.padded(next, 4)}"
+    s.dir = "${s.evo}/${s.run}"
+    if std.sys.Fs.exists(s.dir)? { fail no("${s.dir} already exists") }
+    root_dirs(s)?
+    let c = evo.json.Obj.new()
+    c.put("benchmark", q(o.benchmark))
+    c.put("commit_strategy", q(o.strategy))
+    c.put("comparison_blocked", "false")
+    c.put("current_eval_epoch", "1")
+    c.put("execution_backend", "\"worktree\"")
+    c.put("frontier_strategy", "{\"kind\":\"argmax\",\"params\":{}}")
+    c.put("gate", if o.gate.len() > 0 { q(o.gate) } else { "null" })
+    c.put("initialized_at", stamp())
+    c.put("max_attempts", "3")
+    c.put("metric", q(o.metric))
+    c.put("per_exp_timeout", "${o.timeout}")
+    c.put("project_name", q(if o.name.len() > 0 { o.name.clone() } else { (std.path.file_name(s.root) ?? "repo").clone() }))
+    c.put("repo_root", q(s.root))
+    c.put("runtime_env", "{\"dotenv\":[],\"inherit_shell\":true}")
+    c.put("target", q(o.target))
+    c.put("workspace_dir", "\".evo\"")
+    c.put("worktrees_dir", "\"worktrees\"")
+    evo.store.write_json("${s.dir}/config.json", c.encode())?
+    s.save(evo.graph.Graph.new(evo.proc.now()))?
+    evo.store.write_json("${s.dir}/annotations.json", "{\"annotations\":[]}")?
+    evo.store.write_json("${s.dir}/infra_log.json", "{\"events\":[]}")?
+    if !std.sys.Fs.exists("${s.evo}/project.md")? { std.sys.Fs.write_atomic("${s.evo}/project.md", b"# Project Understanding\n\n")? }
+    // Last, because this is what makes the new run the active one.
+    meta.put("active", q(s.run))
+    meta.put("host", q(o.host))
+    meta.put("next_run", "${next + 1}")
+    evo.store.write_json("${s.evo}/meta.json", meta.encode())?
+    evo.proc.say("Initialized evo workspace ${s.run} at ${s.dir} (host=${o.host}, commit_strategy=${o.strategy})")
+}
+
+/// Removes an experiment's worktree. Only ever a folder of this run.
+fn drop_worktree(s: evo.store.Space, id: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "${s.dir}/worktrees/$id"
+    if id.len() == 0 || id.contains("/") || id.starts_with(".") { return }
+    if std.sys.Fs.exists(path)? {
+        let _ = evo.proc.git(s.root, ["worktree", "remove", "--force", path.clone()])?
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    let _ = evo.proc.git(s.root, ["worktree", "prune"])?
+}
+
+fn drop_branch(s: evo.store.Space, id: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = evo.proc.git(s.root, ["branch", "-D", "evo/${s.run}/$id"])?
+}
+
+/// Makes an experiment with its own branch and worktree; its id.
+pub fn create(s: evo.store.Space, parent: str, message: str) -> str needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    s.refuse_unsupported(config)?
+    let lock = s.lock("graph.json")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let g = s.graph()?
+    let .Some(p) = g.find(parent) else { fail no("unknown parent: $parent") }
+    if g.invalidated_by(parent)? is .Some(by) { fail no("Cannot allocate child of $parent: lineage was invalidated at $by. Branch from the current best valid node instead, or restore the invalidated node if the lineage is usable again.") }
+    if g.nodes[p].is("status", "\"pruned\"") { fail no("Cannot allocate child of pruned parent $parent. Pruning marks a branch as unpromising; branch elsewhere or restore the parent if you want to continue here.") }
+    let start = "HEAD"
+    if parent != "root" {
+        if g.nodes[p].empty("commit") { fail no("Parent $parent has no recorded commit; cannot allocate child") }
+        start = g.nodes[p].text("branch")
+    }
+    let next = g.top.int("next_id", 0)
+    let id = "exp_${evo.store.padded(next, 4)}"
+    let worktree = "${s.dir}/worktrees/$id"
+    let branch = "evo/${s.run}/$id"
+    drop_worktree(s, id)?
+    if evo.proc.git(s.root, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])?.code == 0 { drop_branch(s, id)? }
+    let _ = evo.proc.git_text(s.root, ["worktree", "add", "-b", branch.clone(), worktree.clone(), start])?
+    if std.sys.Fs.exists("${s.evo}/project.md")? {
+        std.sys.Fs.make_dir_all("$worktree/.evo")?
+        std.sys.Fs.write_atomic("$worktree/.evo/project.md", std.sys.Fs.read("${s.evo}/project.md")?)?
+    }
+    let commit = evo.proc.git_text(worktree, ["rev-parse", "HEAD"])?
+    let n = evo.json.Obj.new()
+    for key in ["score", "pruned_reason", "prune_kind", "benchmark_result", "gate_result"] { n.put(key, "null") }
+    n.put("id", q(id))
+    n.put("parent", q(parent))
+    n.put("children", "[]")
+    n.put("gates", "[]")
+    n.put("status", "\"pending\"")
+    n.put("hypothesis", q(message))
+    n.put("created_at", stamp())
+    n.put("updated_at", stamp())
+    n.put("eval_epoch", if config.has("current_eval_epoch") { config.raw("current_eval_epoch") } else { "1" })
+    n.put("backend", "\"worktree\"")
+    n.put("backend_config", "{}")
+    n.put("branch", q(branch))
+    n.put("worktree", q(worktree))
+    n.put("commit", q(commit))
+    n.put("current_attempt", "0")
+    let children = evo.json.append(if g.nodes[p].has("children") { g.nodes[p].raw("children") } else { "[]" }, q(id))
+    g.nodes[p].put("children", children)
+    g.top.put("next_id", "${next + 1}")
+    g.insert(id, move n)
+    std.sys.Fs.make_dir_all(s.experiment(id))?
+    s.save(g)?
+    id
+}
+
+pub fn new(s: evo.store.Space, parent: str, message: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let id = create(s, parent, message)?
+    let o = evo.json.Obj.new()
+    o.add("id", q(id))
+    o.add("worktree", q("${s.dir}/worktrees/$id"))
+    o.add("target", q("${s.dir}/worktrees/$id/${s.config()?.text("target")}"))
+    evo.proc.show(o.encode())
+}
+
+/// Records a score that was measured elsewhere.
+pub fn done(s: evo.store.Space, id: str, score: f64, traces: str, compare: bool) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let config = s.config()?
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    let status = node.text("status")
+    if status != "pending" && status != "active" && status != "evaluated" && status != "failed" { fail no("$id has status '$status' -- cannot record again") }
+    if g.invalidated_by(id)? is .Some(by) { fail no("$id is under invalidated lineage $by; cannot record a promoted result. Create a fresh child from the best valid node instead.") }
+    let parent = node.text("parent")
+    if compare { evo.run.blocked(config, parent)? }
+    let attempt = node.int("current_attempt", 0) + 1
+    let dir = s.attempt(id, attempt)
+    std.sys.Fs.make_dir_all(dir)?
+    if traces.len() > 0 {
+        std.sys.Fs.make_dir_all("$dir/traces")?
+        for e in std.sys.Fs.list(traces)? {
+            if std.sys.Fs.stat("$traces/${e.name}")?.kind is .File { std.sys.Fs.write_atomic("$dir/traces/${e.name}", std.sys.Fs.read("$traces/${e.name}")?)? }
+        }
+    }
+    let parent_score = if parent == "root" { Option<f64>.None } else { g.nodes[g.at(parent)?].num("score") }
+    let keep = compare && evo.graph.keeps(config.text("metric"), score, parent_score)
+    let word = if !compare { "failed" } else if keep { "committed" } else { "evaluated" }
+    let hash = ""
+    let worktree = node.text("worktree")
+    if keep && std.sys.Fs.exists(worktree)? {
+        // Without a commit the change would be lost with its worktree.
+        hash = evo.run.commit(worktree, id, node.text("hypothesis"), config.text("commit_strategy"))?
+        evo.run.anchor(s, id, hash)?
+    }
+    if keep && parent == "root" && config.is("comparison_blocked", "true") {
+        s.configure() { x => x.put("comparison_blocked", "false"); x.drop("comparison_blocked_since") }?
+    }
+    let _ = s.update(id) { n =>
+        n.put("current_attempt", "$attempt")
+        n.put("status", q(word))
+        n.put("score", evo.json.float(score))
+        if hash.len() > 0 { n.put("commit", q(hash)) }
+        if word == "evaluated" { n.put("evaluated_attempts", "${n.int("evaluated_attempts", 0) + 1}") }
+    }?
+    evo.run.write_result(s, id, node, .Some(score), word, [("recorded_only", "true")])?
+    if compare { evo.proc.say("${if keep { "COMMITTED" } else { "EVALUATED" }} $id ${evo.json.float(score)}") } else { evo.proc.say("RECORDED $id score=${evo.json.float(score)} (no compare)") }
+}
+
+/// Gives up on an experiment: its record and its patch stay, its branch and worktree go.
+pub fn discard(s: evo.store.Space, id: str, reason: str, class: str, force: bool) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    if id == "root" { fail no("cannot discard the root") }
+    let status = node.text("status")
+    if status == "committed" { fail no("cannot discard committed node $id: discarding would destroy its branch ref and risk orphaning the commit. Use `evo-blood prune $id --reason \"...\"` instead, which keeps the commit so it can be restored.") }
+    if status == "active" && !force { fail no("cannot discard active node $id: a benchmark may be in flight. Wait for the run to finish, or pass --force to override.") }
+    let live: Vec<str> = []
+    for c in evo.json.texts(node.raw("children")) { if g.find(c) is .Some(i) { if !g.nodes[i].is("status", "\"discarded\"") { live.push(c.clone()) } } }
+    if live.len() > 0 { fail no("cannot discard $id: it has ${live.len()} non-discarded child experiment(s) (${std.text.join(live, ", ")}). Discard or commit-and-prune those first.") }
+    let worktree = node.text("worktree")
+    if std.sys.Fs.exists(worktree)? && std.sys.Fs.exists("$worktree/.git")? {
+        let parent = g.nodes[g.at(node.text("parent"))?].text("commit")
+        let config = s.config()?
+        std.sys.Fs.make_dir_all(s.experiment(id))?
+        evo.store.write_diff(worktree, if parent.len() > 0 { parent } else { node.text("commit") }, config.text("commit_strategy") != "tracked-only", config, "${s.experiment(id)}/diff.patch")?
+    }
+    let _ = s.update(id) { n =>
+        n.put("status", "\"discarded\"")
+        n.put("discard_reason", q(reason))
+        if class.len() > 0 { n.put("failure_class", q(class)) }
+    }?
+    let extra: Vec<(str, str)> = [("reason", q(reason))]
+    if class.len() > 0 { extra.push(("failure_class", q(class))) }
+    evo.run.write_result(s, id, node, node.num("score"), "discarded", extra)?
+    drop_worktree(s, id)?
+    drop_branch(s, id)?
+    evo.proc.say("DISCARDED $id: $reason")
+}
+
+pub fn prune(s: evo.store.Space, id: str, invalid: bool, yes: bool, reason: Option<str>) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let metric = s.config()?.text("metric")
+    let g = s.graph()?
+    let i = g.at(id)?
+    let status = g.nodes[i].text("status")
+    if status != "committed" && status != "evaluated" { fail no("only committed or evaluated nodes can be pruned; $id is '$status'") }
+    if invalid && !yes {
+        if g.best(metric) is .Some(b) {
+            if g.path(g.ids[b])?.contains(i) { fail no("$id is on the current best valid spine ending at ${g.ids[b]}. Invalidating it can change the selected best result and exclude descendants. If this is intentional, rerun with `evo-blood prune $id --invalid --yes --reason \"...\"`.") }
+        }
+    }
+    let kind = if invalid { "invalid" } else { "exhausted" }
+    let _ = s.update(id) { n =>
+        n.put("status", "\"pruned\"")
+        n.put("pruned_reason", evo.json.quote_some(reason))
+        n.put("prune_kind", q(kind))
+    }?
+    evo.proc.say("PRUNED $id [$kind]${if reason is .Some(r) { ": $r" } else { "" }}")
+}
+
+pub fn restore(s: evo.store.Space, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let node = g.nodes[g.at(id)?].clone()
+    let status = node.text("status")
+    // Only a kept change has an anchor.
+    let kept = evo.proc.git(s.root, ["rev-parse", "--verify", "--quiet", "refs/evo-anchor/${s.run}/$id"])?.code == 0
+    if status == "pruned" {
+        let back = if kept { "committed" } else { "evaluated" }
+        let _ = s.update(id) { n =>
+            n.put("status", q(back))
+            n.put("pruned_reason", "null")
+            n.put("prune_kind", "null")
+        }?
+        evo.proc.say("RESTORED $id: pruned → $back")
+        return
+    }
+    if status != "discarded" { fail no("cannot restore $id: status is '$status'; only `pruned` and `discarded` nodes can be restored.") }
+    if !kept { fail no("cannot restore $id: its change was never committed. It is in ${s.experiment(id)}/diff.patch; apply that to a new experiment.") }
+    let commit = node.text("commit")
+    let branch = "evo/${s.run}/$id"
+    let _ = evo.proc.git_text(s.root, ["branch", "-f", branch.clone(), commit.clone()])?
+    let _ = s.update(id) { n =>
+        n.put("status", "\"committed\"")
+        n.put("discard_reason", "null")
+        n.put("worktree_stale", "true")
+    }?
+    evo.proc.say("RESTORED $id: discarded → committed (branch=$branch recreated from ${commit[0..std.num.min(8, commit.len())]})")
+}
+
+/// Removes the worktrees of finished experiments, and folders that belong to none.
+pub fn gc(s: evo.store.Space) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let removed: Vec<str> = []
+    let swept: Vec<str> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if g.ids[i] == "root" || !(n.is("status", "\"committed\"") || n.is("status", "\"failed\"") || n.is("status", "\"pruned\"")) { continue }
+        let busy = false
+        for c in evo.json.texts(n.raw("children")) { if g.find(c) is .Some(k) { if g.nodes[k].is("status", "\"active\"") { busy = true } } }
+        if busy || !(std.sys.Fs.exists("${s.dir}/worktrees/${g.ids[i]}")?) { continue }
+        drop_worktree(s, g.ids[i])?
+        removed.push(g.ids[i].clone())
+    }
+    for e in std.sys.Fs.list("${s.dir}/worktrees")? {
+        if g.find(e.name).is_some() || !(e.kind is .Dir) { continue }
+        drop_worktree(s, e.name)?
+        swept.push("${s.dir}/worktrees/${e.name}")
+    }
+    swept.sort()
+    let o = evo.json.Obj.new()
+    o.add("removed", evo.json.quoted(removed))
+    if swept.len() > 0 { o.add("swept", "{\"worktree\":${evo.json.quoted(swept)}}") }
+    evo.proc.show(o.encode())
+}
+
+/// Deletes the active run with its worktrees and branches.
+pub fn reset(s: evo.store.Space) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    if !s.run.starts_with("run_") || s.run.contains("/") { fail no("workspace is not initialized; run `evo-blood init ...` first") }
+    let g = s.graph()?
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].is("status", "\"active\"") && evo.run.running(s, g.ids[i], g.nodes[i].int("current_attempt", 0))? { fail no("${g.ids[i]} is running; stop it with `evo-blood abort ${g.ids[i]}` first") }
+    }
+    for e in std.sys.Fs.list("${s.dir}/worktrees") ?? [] { drop_worktree(s, e.name)? }
+    let refs = evo.proc.git_text(s.root, ["for-each-ref", "--format=%(refname)", "refs/heads/evo/${s.run}/", "refs/evo-anchor/${s.run}/"])?
+    if refs.len() > 0 { for r in refs.lines() { let _ = evo.proc.git(s.root, ["update-ref", "-d", r.clone()])? } }
+    std.sys.Fs.remove_tree(s.dir)?
+    let meta = evo.store.read_json("${s.evo}/meta.json")?
+    meta.put("active", "null")
+    evo.store.write_json("${s.evo}/meta.json", meta.encode())?
+    evo.proc.say("Reset evo runtime state")
+}
+
+/// Stops a run: its process, and its benchmark if that is left.
+pub fn abort(s: evo.store.Space, id: str, timeout: u64, force: bool) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let n = g.nodes[g.at(id)?].clone()
+    if !n.is("status", "\"active\"") { evo.proc.say("NOTE: $id is '${n.text("status")}', not active. Nothing to abort."); return }
+    let attempt = n.int("current_attempt", 0)
+    let state = evo.store.read_json("${s.attempt(id, attempt)}/attempt_state.json")?
+    let pid = state.int("pid", 0)
+    if !evo.run.running(s, id, attempt)? || pid < 2 { evo.proc.say("$id: driver PID $pid already not alive"); return }
+    try { std.sys.Process.kill(pid, if force { 9 } else { 15 })? } catch { std.os.Errno { .. } => fail no("failed to signal PID $pid") }
+    if !force {
+        evo.proc.say("$id: SIGTERM sent to driver PID $pid; waiting up to ${timeout}s for clean exit...")
+        let left = timeout * 10
+        while left > 0 && evo.run.running(s, id, attempt)? { evo.proc.pause(100); left -= 1 }
+        if !evo.run.running(s, id, attempt)? { evo.proc.say("$id: driver PID $pid and its tree exited cleanly"); return }
+        try { std.sys.Process.kill(pid, 9)? } catch { std.os.Errno { .. } => {} }
+    }
+    let group = evo.store.read_json("${s.attempt(id, attempt)}/attempt_state.json")?.int("benchmark_group", 0)
+    if group > 1 {
+        let c = std.sys.command("/bin/kill")
+        c.args = ["-KILL", "--", "-$group"]
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let _ = child.close_exit()?
+    }
+    evo.proc.say("$id: SIGKILL sent to driver PID $pid and its benchmark")
+}
+
+pub fn status(s: evo.store.Space) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let c = s.config()?
+    let g = s.graph()?
+    let invalid = g.invalid()
+    let kept: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..g.nodes.len() {
+        if g.kept(i, invalid) { kept += 1 }
+        let word = g.nodes[i].text("status")
+        counts.insert(word.clone(), (counts.lookup(word) ?? 0) + 1)
+    }
+    let best = if g.best(c.text("metric")) is .Some(b) { g.nodes[b].raw("score") } else { "None" }
+    let blocked = ""
+    evo.proc.say("metric=${c.text("metric")} epoch=${c.int("current_eval_epoch", 1)} experiments=${g.nodes.len() - 1} committed=$kept evaluated=${counts.lookup("evaluated") ?? 0} discarded=${counts.lookup("discarded") ?? 0} failed=${counts.lookup("failed") ?? 0} active=${counts.lookup("active") ?? 0} best=$best$blocked")
+}
+
+fn strategy(kind: str, params: str) -> str fails { evo.proc.Fail } {
+    if kind == "argmax" { return "{\"kind\":\"argmax\",\"params\":{}}" }
+    if kind != "top_k" { fail no("unknown frontier strategy '$kind' (supported: argmax, top_k)") }
+    let k: u64 = 5
+    if params.len() > 0 {
+        let o = try { evo.json.Obj.parse(std.bytes.of_str(params))? } catch { e => fail no("--params must be JSON: $e") }
+        if o.has("k") { k = o.int("k", 0) }
+    }
+    if k < 1 || k > 50 { fail no("top_k: k must be between 1 and 50") }
+    "{\"kind\":\"top_k\",\"params\":{\"k\":$k}}"
+}
+
+pub fn frontier(s: evo.store.Space, kind: str, params: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let c = s.config()?
+    let g = s.graph()?
+    let configured = try { evo.json.Obj.parse(std.bytes.of_str(c.raw("frontier_strategy")))? } catch { _ => evo.json.Obj.new() }
+    // A shared workspace may be set to a strategy that only the original has.
+    let own = configured.text("kind")
+    let used = if kind.len() > 0 { strategy(kind, params)? } else if own == "top_k" { strategy(own, configured.raw("params"))? } else if own == "argmax" || own.len() == 0 { strategy("argmax", "")? } else { fail no("unknown frontier strategy '$own' in the configuration; pass --strategy argmax or top_k") }
+    let u = try { evo.json.Obj.parse(std.bytes.of_str(used))? } catch { _ => evo.json.Obj.new() }
+    let p = try { evo.json.Obj.parse(std.bytes.of_str(u.raw("params")))? } catch { _ => evo.json.Obj.new() }
+    let nodes: Vec<str> = []
+    let ids: Vec<str> = []
+    for i in g.frontier(c.text("metric")) {
+        if ids.len() >= p.int("k", 1) { break }
+        let n = evo.json.Obj.new()
+        n.add("id", q(g.ids[i]))
+        n.add("score", g.nodes[i].raw("score"))
+        n.add("epoch", g.nodes[i].raw("eval_epoch"))
+        n.add("hypothesis", g.nodes[i].raw("hypothesis"))
+        n.add("rank", "${ids.len() + 1}")
+        nodes.push(n.encode())
+        ids.push(g.ids[i].clone())
+    }
+    let o = evo.json.Obj.new()
+    o.add("strategy", used.clone())
+    o.add("generated_at", stamp())
+    o.add("nodes", evo.json.list(nodes))
+    let e = evo.json.Obj.new()
+    e.put("kind", "\"frontier\"")
+    e.put("message", q("frontier(${u.text("kind")}) -> ${ids.len()} id(s)"))
+    e.put("returned_ids", evo.json.quoted(ids))
+    e.put("strategy", used)
+    e.put("timestamp", stamp())
+    s.append("infra_log.json", "events", e.encode())?
+    evo.proc.show(o.encode())
+}
+
+/// Whole nodes with one status, the latest first.
+pub fn with_status(s: evo.store.Space, status: str, like: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let found: Vec<u64> = []
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].text("status") != status { continue }
+        if like.len() > 0 && !g.nodes[i].text("hypothesis").lower().contains(like.lower()) { continue }
+        found.push(i)
+    }
+    found.sort_by { a, b => if g.nodes[a].raw("updated_at") == g.nodes[b].raw("updated_at") { a.cmp(b) } else { g.nodes[b].raw("updated_at").cmp(g.nodes[a].raw("updated_at")) } }
+    evo.proc.show(evo.json.list([g.nodes[i].encode() for i in found]))
+}
+
+fn effective(g: evo.graph.Graph, id: str) -> str fails { evo.proc.Fail } {
+    evo.json.list([x.0.encode() for x in g.gates(id)?])
+}
+
+pub fn get(s: evo.store.Space, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let n = g.nodes[g.at(id)?].clone()
+    let own = if n.has("gates") { n.raw("gates") } else { "[]" }
+    n.put("gates", effective(g, id)?)
+    n.add("own_gates", own)
+    evo.proc.show(n.encode())
+}
+
+/// Copies a file to standard output in pieces.
+fn print_file(path: str) needs { evo.proc.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        std.sys.Stdio.write_out(buf)?
+    }
+}
+
+pub fn get_file(s: evo.store.Space, id: str, name: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let _ = s.graph()?.at(id)?
+    print_file("${s.experiment(id)}/$name")?
+    evo.proc.say("")
+}
+
+pub fn diff(s: evo.store.Space, id: str, other: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let a = g.nodes[g.at(id)?].clone()
+    if other.len() == 0 {
+        let path = "${s.attempt(id, a.int("current_attempt", 0))}/diff.patch"
+        if std.sys.Fs.exists(path)? { print_file(path)? }
+        evo.proc.say("")
+        return
+    }
+    let b = g.nodes[g.at(other)?].clone()
+    if a.empty("commit") || b.empty("commit") { fail no("both experiments must have a commit or branch to diff") }
+    let d = evo.proc.git(s.root, ["diff", a.text("commit"), b.text("commit"), "--", s.config()?.text("target")])?
+    if d.code != 0 { fail no("git diff failed: ${std.text.from_utf8_lossy(d.err).trim()}") }
+    std.sys.Stdio.write_out(d.out)?
+    evo.proc.say("")
+}
+
+pub fn traces(s: evo.store.Space, id: str, task: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let dir = "${s.attempt(id, g.nodes[g.at(id)?].int("current_attempt", 0))}/traces"
+    if task.len() > 0 { print_file("$dir/task_$task.json")?; evo.proc.say(""); return }
+    let names: Vec<str> = []
+    if std.sys.Fs.exists(dir)? { for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".json") { names.push(e.name.clone()) } } }
+    names.sort()
+    let o = evo.json.Obj.new()
+    for name in names { o.add(name, evo.store.read_json("$dir/$name")?.encode()) }
+    evo.proc.show(o.encode())
+}
+
+pub fn path(s: evo.store.Space, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    for i in g.path(id)? {
+        let n = g.nodes[i]
+        let score = if n.raw("score") == "null" { "" } else { "  score=${n.raw("score")}" }
+        if g.ids[i] == "root" { evo.proc.say("root$score") } else { evo.proc.say("  -> ${g.ids[i]}$score  ${n.text("hypothesis")}") }
+    }
+}
+
+/// The difference of two raw scores, rounded, or null.
+fn gap(a: Option<f64>, b: Option<f64>) -> str {
+    if a is .Some(x) && b is .Some(y) { evo.json.float(evo.run.rounded(x - y, 6)) } else { "null" }
+}
+
+pub fn show(s: evo.store.Space, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let n = g.nodes[g.at(id)?].clone()
+    let line = g.path(id)?
+    let parent: Option<f64> = .None
+    let parent_raw = "null"
+    if g.find(n.text("parent")) is .Some(p) { parent = g.nodes[p].num("score"); parent_raw = g.nodes[p].raw("score") }
+    let attempts: Vec<str> = []
+    for k in 1..n.int("current_attempt", 0) + 1 {
+        let dir = s.attempt(id, k)
+        if !(std.sys.Fs.exists("$dir/outcome.json")?) { continue }
+        let out = evo.store.read_json("$dir/outcome.json")?
+        let a = evo.json.Obj.new()
+        a.add("n", "$k")
+        a.add("score_delta", gap(out.num("score"), out.num("parent_score")))
+        a.add("change_files", if out.has("change_files") { out.raw("change_files") } else { "[]" })
+        a.keys.insert(1, "outcome") ?? ()
+        a.vals.insert(1, out.encode()) ?? ()
+        if std.sys.Fs.exists("$dir/diff.patch")? {
+            let p = evo.store.read_patch("$dir/diff.patch")?
+            a.add("diff", q(std.text.from_utf8_lossy(std.sys.Fs.read("$dir/diff.patch")?)))
+            if p.files.len() > 0 { a.add("diff_added", "${p.added}"); a.add("diff_removed", "${p.removed}") }
+        }
+        attempts.push(a.encode())
+    }
+    let notes: Vec<str> = []
+    for a in evo.json.objects(evo.store.read_json("${s.dir}/annotations.json")?.raw("annotations")) { if a.text("experiment_id") == id { notes.push(a.encode()) } }
+    let o = evo.json.Obj.new()
+    o.add("id", q(id))
+    for key in ["hypothesis", "status", "score"] { o.add(key, n.raw(key)) }
+    o.add("parent_id", n.raw("parent"))
+    o.add("parent_score", parent_raw)
+    o.add("score_delta", gap(n.num("score"), parent))
+    o.add("branch_root", q(if line.len() > 1 { g.ids[line[1]].clone() } else { id.clone() }))
+    o.add("path_to_root", evo.json.quoted([g.ids[i].clone() for i in line]))
+    o.add("children", n.raw("children"))
+    o.add("effective_gates", effective(g, id)?)
+    o.add("attempts", evo.json.list(attempts))
+    o.add("annotations", evo.json.list(notes))
+    o.add("notes", if n.has("notes") { n.raw("notes") } else { "[]" })
+    o.add("tags", if n.has("tags") { n.raw("tags") } else { "[]" })
+    o.add("discard_reason", n.raw("discard_reason"))
+    o.add("pruned_reason", n.raw("pruned_reason"))
+    evo.proc.show(o.encode())
+}
+
+/// One line for each experiment that did not make it, with the reason.
+pub fn failures(s: evo.store.Space) -> str needs { std.sys.Fs } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let out = ""
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let status = n.text("status")
+        if status != "failed" && status != "evaluated" && status != "discarded" && !(status == "pruned" && n.text("prune_kind") == "invalid") { continue }
+        let why: Vec<str> = []
+        if status == "discarded" { why.push(n.text("discard_reason")) }
+        else if status == "pruned" { why.push("invalid${if n.some("pruned_reason") is .Some(r) { ": $r" } else { "" }}") }
+        else if status == "failed" { why.push(if n.empty("error") { "recorded as failed" } else { n.text("error") }) }
+        else {
+            if !n.empty("gate_failures") { why.push("gate_failed=${std.text.join(evo.json.texts(n.raw("gate_failures")), ",")}") }
+            else { why.push("score_regressed") }
+        }
+        let score = if n.raw("score") == "null" { "" } else { " score=${n.raw("score")}" }
+        out.push("${g.ids[i]} $status$score parent=${n.text("parent")} ${std.text.join(why, " ").replace("\n", " ")} | ${n.text("hypothesis").replace("\n", " ")}\n")
+    }
+    out
+}
+
+pub fn annotate(s: evo.store.Space, id: str, task: Option<str>, text: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let _ = s.graph()?.at(id)?
+    let o = evo.json.Obj.new()
+    o.add("experiment_id", q(id))
+    o.add("task_id", evo.json.quote_some(task))
+    o.add("analysis", q(text))
+    o.add("timestamp", stamp())
+    s.append("annotations.json", "annotations", sorted(o))?
+    evo.proc.show(o.encode())
+}
+
+/// The same fields in alphabetical order, as files have them.
+fn sorted(o: evo.json.Obj) -> str {
+    let out = evo.json.Obj.new()
+    for i in 0..o.keys.len() { out.put(o.keys[i], o.vals[i].clone()) }
+    out.encode()
+}
+
+pub fn annotations(s: evo.store.Space, task: str, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let out: Vec<str> = []
+    for a in evo.json.objects(evo.store.read_json("${s.dir}/annotations.json")?.raw("annotations")) {
+        if (task.len() == 0 || a.text("task_id") == task) && (id.len() == 0 || a.text("experiment_id") == id) { out.push(a.encode()) }
+    }
+    evo.proc.show(evo.json.list(out))
+}
+
+fn note_entry(text: str, id: Option<str>) -> evo.json.Obj needs { std.sys.Clock } {
+    let o = evo.json.Obj.new()
+    o.add("text", q(text))
+    o.add("timestamp", stamp())
+    o.add("exp_id", evo.json.quote_some(id))
+    o
+}
+
+pub fn set(s: evo.store.Space, id: str, tag: str, note: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let entry = sorted(note_entry(note, .Some(id.clone())))
+    let n = s.update(id) { n =>
+        let tags = if n.has("tags") { n.raw("tags") } else { "[]" }
+        let notes = if n.has("notes") { n.raw("notes") } else { "[]" }
+        if tag.len() > 0 && !evo.json.items(tags).contains(q(tag)) { tags = evo.json.append(tags, q(tag)) }
+        if note.len() > 0 { notes = evo.json.append(notes, entry) }
+        n.put("tags", tags)
+        n.put("notes", notes)
+    }?
+    evo.proc.show(n.encode())
+}
+
+pub fn note(s: evo.store.Space, text: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let entry = note_entry(text, .None)
+    {
+        let lock = s.lock("graph.json")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let g = s.graph()?
+        let all = evo.json.append(if g.top.has("workspace_notes") { g.top.raw("workspace_notes") } else { "[]" }, sorted(entry))
+        g.top.put("workspace_notes", all)
+        s.save(g)?
+    }
+    evo.proc.show(entry.encode())
+}
+
+pub fn notes(s: evo.store.Space, id: str, workspace: bool, limit: u64) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let g = s.graph()?
+    let all = evo.json.objects(g.top.raw("workspace_notes"))
+    for i in 0..g.nodes.len() { if g.ids[i] != "root" && !g.nodes[i].empty("notes") { for n in evo.json.objects(g.nodes[i].raw("notes")) { all.push(n.clone()) } } }
+    let order: Vec<u64> = []
+    for i in 0..all.len() {
+        if id.len() > 0 && all[i].text("exp_id") != id { continue }
+        if workspace && !all[i].empty("exp_id") { continue }
+        order.push(i)
+    }
+    order.sort_by { a, b => if all[a].raw("timestamp") == all[b].raw("timestamp") { a.cmp(b) } else { all[b].raw("timestamp").cmp(all[a].raw("timestamp")) } }
+    let out: Vec<str> = []
+    for i in order { if limit == 0 || out.len() < limit { out.push(all[i].encode()) } }
+    evo.proc.show(evo.json.list(out))
+}
+
+pub fn event(s: evo.store.Space, message: str, breaking: bool) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let _ = s.config()?
+    let o = evo.json.Obj.new()
+    o.add("message", q(message))
+    o.add("breaking", evo.json.boolean(breaking))
+    o.add("timestamp", stamp())
+    s.append("infra_log.json", "events", sorted(o))?
+    if breaking {
+        s.configure() { c =>
+            c.put("current_eval_epoch", "${c.int("current_eval_epoch", 1) + 1}")
+            c.put("comparison_blocked", "true")
+        }?
+    }
+    evo.proc.show(o.encode())
+}
+
+pub fn events(s: evo.store.Space, limit: u64) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let _ = s.config()?
+    let all = evo.json.items(evo.store.read_json("${s.dir}/infra_log.json")?.raw("events"))
+    all.reverse()
+    let out: Vec<str> = []
+    for e in all { if limit == 0 || out.len() < limit { out.push(e.clone()) } }
+    evo.proc.show(evo.json.list(out))
+}
+
+pub fn gate_add(s: evo.store.Space, id: str, name: str, command: str, phase: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    // The name becomes part of a log file's name.
+    if name.len() == 0 || name.contains("/") { fail no("a gate's name can't be empty or contain '/'") }
+    let g = s.graph()?
+    for x in evo.json.objects(g.nodes[g.at(id)?].raw("gates")) { if x.text("name") == name { fail no("gate '$name' already exists on $id") } }
+    let o = evo.json.Obj.new()
+    o.add("name", q(name))
+    o.add("command", q(command))
+    o.add("phase", q(phase))
+    o.add("added_at", stamp())
+    let entry = sorted(o)
+    let _ = s.update(id) { n =>
+        let all = evo.json.append(if n.has("gates") { n.raw("gates") } else { "[]" }, entry)
+        n.put("gates", all)
+    }?
+    evo.proc.show(o.encode())
+}
+
+pub fn gate_remove(s: evo.store.Space, id: str, name: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let found = false
+    let _ = s.update(id) { n =>
+        let left: Vec<str> = []
+        for x in evo.json.objects(n.raw("gates")) { if x.text("name") == name { found = true } else { left.push(x.encode()) } }
+        n.put("gates", evo.json.list(left))
+    }?
+    if !found { fail no("gate '$name' not found on $id") }
+    evo.proc.say("Removed gate '$name' from $id")
+}
+
+pub fn gate_list(s: evo.store.Space, id: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let out: Vec<str> = []
+    for x in s.graph()?.gates(id)? {
+        let o = evo.json.Obj.new()
+        o.add("name", x.0.raw("name"))
+        o.add("command", x.0.raw("command"))
+        o.add("phase", if x.0.has("phase") { x.0.raw("phase") } else { "\"post\"" })
+        o.add("from", q(x.1))
+        out.push(o.encode())
+    }
+    evo.proc.show(evo.json.list(out))
+}
+
+pub fn config_show(s: evo.store.Space) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } { evo.proc.show(s.config()?.encode()) }
+
+pub fn config_set(s: evo.store.Space, field: str, value: str) needs { evo.proc.Host } fails { evo.proc.Fail, std.sys.IoError } {
+    let raw = q(value)
+    if field == "metric" { if value != "max" && value != "min" { fail no("metric must be 'max' or 'min'") } }
+    else if field == "commit-strategy" { if value != "all" && value != "tracked-only" { fail no("commit-strategy must be 'all' or 'tracked-only'") } }
+    else if field == "max-attempts" || field == "per-exp-timeout" {
+        let n = std.num.parse_u64(value.trim()) ?? 0
+        if n == 0 { fail no("$field must be a positive integer${if field == "per-exp-timeout" { " (seconds)" } else { "" }}") }
+        raw = "$n"
+    }
+    else if field == "gate" { raw = if value.trim().len() == 0 { "null" } else { q(value.trim()) } }
+    else if field == "frontier-strategy" {
+        let text = value.trim().clone()
+        if text.starts_with("{") {
+            let o = try { evo.json.Obj.parse(std.bytes.of_str(text))? } catch { e => fail no("frontier-strategy must be valid JSON: $e") }
+            raw = strategy(o.text("kind"), if o.has("params") { o.raw("params") } else { "" })?
+        } else { raw = strategy(text, "")? }
+    }
+    else if field != "project-name" && field != "target" && field != "benchmark" { fail no("unknown config field: $field") }
+    s.configure() { c => c.put(field.replace("-", "_"), raw.clone()) }?
+    evo.proc.say("config $field set")
+}

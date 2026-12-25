@@ -1,0 +1,322 @@
+/// The experiment tree: which experiments exist, how they relate, and which results count.
+namespace evo.graph
+
+pub struct Graph {
+    /// Everything in the file but the nodes.
+    pub top: evo.json.Obj
+    pub ids: Vec<str>
+    pub nodes: Vec<evo.json.Obj>
+    index: Map<str, u64>
+}
+
+
+fn no(why: str) -> evo.proc.Fail { evo.proc.Fail { why: why.clone() } }
+
+/// A tree with only the root, which stands for the repository as it was.
+pub fn Graph.new(stamp: str) -> Graph {
+    let top = evo.json.Obj.new()
+    top.put("next_id", "0")
+    top.put("root", "\"root\"")
+    top.put("workspace_notes", "[]")
+    let n = evo.json.Obj.new()
+    for key in ["parent", "eval_epoch", "score", "branch", "worktree", "commit", "pruned_reason", "prune_kind"] { n.put(key, "null") }
+    for key in ["children", "gates"] { n.put(key, "[]") }
+    n.put("id", "\"root\"")
+    n.put("status", "\"root\"")
+    n.put("hypothesis", "\"synthetic root\"")
+    n.put("created_at", evo.json.quote(stamp))
+    n.put("updated_at", evo.json.quote(stamp))
+    let g = Graph { top, ids: [], nodes: [], index: Map.new() }
+    g.insert("root", move n)
+    g
+}
+
+pub fn Graph.parse(b: [u8]) -> Graph fails { std.json.Bad } {
+    let g = Graph { top: evo.json.Obj.new(), ids: [], nodes: [], index: Map.new() }
+    let c = std.json.Cursor.new(b)
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("nodes") {
+            let nodes = f.value
+            while nodes.next_field()? is .Some(n) {
+                let id = n.key_str()?
+                g.index.insert(id.clone(), g.ids.len())
+                g.ids.push(id)
+                g.nodes.push(evo.json.Obj.read(n.value)?)
+            }
+        } else { g.top.keys.push(f.key_str()?); g.top.vals.push(evo.json.compact(f.value.raw()?)) }
+    }
+    g
+}
+
+/// The file's text, as the original writes it.
+pub fn Graph.write(g: Graph, mut out: std.bytes.Bytes) {
+    out.push_str("{")
+    let first = true
+    let wrote = false
+    for i in 0..g.top.keys.len() + 1 {
+        if !wrote && (i == g.top.keys.len() || "nodes" < g.top.keys[i]) {
+            wrote = true
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\n  \"nodes\": {")
+            for n in 0..g.ids.len() {
+                if n > 0 { out.push_byte(',') }
+                out.push_str("\n    ${evo.json.quote(g.ids[n])}: ")
+                evo.json.pretty(std.bytes.of_str(g.nodes[n].encode()), 2, mut out)
+            }
+            out.push_str("\n  }")
+        }
+        if i == g.top.keys.len() { break }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\n  ${evo.json.quote(g.top.keys[i])}: ")
+        evo.json.pretty(std.bytes.of_str(g.top.vals[i]), 1, mut out)
+    }
+    out.push_str("\n}\n")
+}
+
+/// Adds a node where its id belongs in alphabetical order.
+pub fn Graph.insert(mut g: Graph, id: str, move node: evo.json.Obj) {
+    let at: u64 = 0
+    while at < g.ids.len() && g.ids[at] < id { at += 1 }
+    g.ids.insert(at, id.clone()) ?? ()
+    g.nodes.insert(at, node) ?? ()
+    for i in at..g.ids.len() { g.index.insert(g.ids[i].clone(), i) }
+}
+
+pub fn Graph.find(g: Graph, id: str) -> Option<u64> { g.index.lookup(id) }
+
+pub fn Graph.at(g: Graph, id: str) -> u64 fails { evo.proc.Fail } {
+    if g.index.lookup(id) is .Some(i) { i } else { fail no("unknown experiment: $id") }
+}
+
+/// The nodes from the root down to `id`.
+pub fn Graph.path(g: Graph, id: str) -> Vec<u64> fails { evo.proc.Fail } {
+    let out: Vec<u64> = []
+    let at = g.at(id)?
+    while true {
+        out.push(at)
+        if out.len() > g.nodes.len() { fail no("the experiment tree is damaged: $id is its own ancestor") }
+        let parent = g.nodes[at].text("parent")
+        if parent.len() == 0 { break }
+        at = g.at(parent)?
+    }
+    out.reverse()
+    out
+}
+
+pub fn status_is(n: evo.json.Obj, status: str) -> bool { n.text("status") == status }
+
+fn pruned_as(n: evo.json.Obj, kind: str) -> bool { n.is("status", "\"pruned\"") && n.text("prune_kind") == kind }
+
+/// The first ancestor (or the node itself) whose result was declared invalid.
+pub fn Graph.invalidated_by(g: Graph, id: str) -> Option<str> fails { evo.proc.Fail } {
+    for i in g.path(id)? { if g.ids[i] != "root" && pruned_as(g.nodes[i], "invalid") { return .Some(g.ids[i].clone()) } }
+    .None
+}
+
+/// For every node, whether it or an ancestor was declared invalid.
+pub fn Graph.invalid(g: Graph) -> Vec<bool> {
+    let known: Vec<u8> = Vec.filled<u8>(g.nodes.len(), 0)
+    for i in 0..g.nodes.len() {
+        let chain: Vec<u64> = []
+        let at = i
+        let bad: u8 = 1
+        while true {
+            if known[at] != 0 { bad = known[at]; break }
+            if pruned_as(g.nodes[at], "invalid") { known[at] = 2; bad = 2; break }
+            chain.push(at)
+            if chain.len() > g.nodes.len() { break }
+            if g.find(g.nodes[at].text("parent")) is .Some(p) { at = p } else { break }
+        }
+        for c in chain { known[c] = bad }
+    }
+    [k == 2 for k in known]
+}
+
+/// Whether a node's score may be the best one.
+fn Graph.counts(g: Graph, i: u64, invalid: Vec<bool>) -> bool {
+    let n = g.nodes[i]
+    if g.ids[i] == "root" || invalid[i] || n.is("gate_result", "false") || n.num("score").is_none() { return false }
+    n.is("status", "\"committed\"") || (pruned_as(n, "exhausted") && !n.empty("commit"))
+}
+
+/// What `status` counts as committed.
+pub fn Graph.kept(g: Graph, i: u64, invalid: Vec<bool>) -> bool {
+    let n = g.nodes[i]
+    !invalid[i] && (n.is("status", "\"committed\"") || (pruned_as(n, "exhausted") && !n.empty("commit")))
+}
+
+pub fn better(metric: str, a: f64, b: f64) -> bool { if metric == "min" { a < b } else { a > b } }
+
+/// A result is kept when it is at least as good as its parent's.
+pub fn keeps(metric: str, score: f64, parent: Option<f64>) -> bool {
+    if parent is .Some(p) { if metric == "min" { score <= p } else { score >= p } } else { true }
+}
+
+pub fn Graph.best(g: Graph, metric: str) -> Option<u64> {
+    let invalid = g.invalid()
+    let best: Option<u64> = .None
+    let top = 0.0
+    for i in 0..g.nodes.len() {
+        if !g.counts(i, invalid) { continue }
+        let s = g.nodes[i].num("score") ?? 0.0
+        if best.is_none() || better(metric, s, top) { best = .Some(i); top = s }
+    }
+    best
+}
+
+/// Kept experiments that nothing has been built on, best first.
+pub fn Graph.frontier(g: Graph, metric: str) -> Vec<u64> {
+    let invalid = g.invalid()
+    let covered = Vec.filled<bool>(g.nodes.len(), false)
+    for i in 0..g.nodes.len() {
+        if invalid[i] || !(g.nodes[i].is("status", "\"committed\"") || g.nodes[i].is("status", "\"active\"")) { continue }
+        if g.find(g.nodes[i].text("parent")) is .Some(p) { covered[p] = true }
+    }
+    let out: Vec<u64> = []
+    for i in 0..g.nodes.len() { if !invalid[i] && !covered[i] && g.nodes[i].is("status", "\"committed\"") { out.push(i) } }
+    out.sort_by { a, b => g.rank(metric, a, b) }
+    out
+}
+
+fn Graph.rank(g: Graph, metric: str, a: u64, b: u64) -> Ordering {
+    let (x, y) = (g.nodes[a].num("score"), g.nodes[b].num("score"))
+    if x.is_none() && y.is_none() { return a.cmp(b) }
+    if x.is_none() { return .Greater }
+    if y.is_none() { return .Less }
+    let (p, q) = (x ?? 0.0, y ?? 0.0)
+    if better(metric, p, q) { .Less } else if better(metric, q, p) { .Greater } else { a.cmp(b) }
+}
+
+/// The gates that apply at `id`, from the root down, each with the node it comes from. A name
+/// that appears twice counts once, nearest the root.
+pub fn Graph.gates(g: Graph, id: str) -> Vec<(evo.json.Obj, str)> fails { evo.proc.Fail } {
+    let out: Vec<(evo.json.Obj, str)> = []
+    for i in g.path(id)? {
+        if g.nodes[i].empty("gates") { continue }
+        for gate in evo.json.objects(g.nodes[i].raw("gates")) {
+            let seen = false
+            for o in out { if o.0.raw("name") == gate.raw("name") { seen = true } }
+            if !seen { out.push((gate.clone(), g.ids[i].clone())) }
+        }
+    }
+    out
+}
+
+fn Graph.label(g: Graph, i: u64) -> str {
+    let n = g.nodes[i]
+    let out = "${g.ids[i]} ${n.text("status")}"
+    if n.raw("score") != "null" { out.push(" score=${n.raw("score")}") }
+    if n.raw("eval_epoch") != "null" { out.push(" epoch=${n.raw("eval_epoch")}") }
+    if !n.empty("pruned_reason") { out.push(" pruned") }
+    if !n.empty("gates") { out.push(" gates=${evo.json.items(n.raw("gates")).len()}") }
+    if g.ids[i] != "root" && !n.empty("hypothesis") { out.push(" ${n.text("hypothesis")}") }
+    out
+}
+
+struct Step { at: u64, prefix: str, last: bool }
+
+/// The tree as text, without a final line break.
+pub fn Graph.tree(g: Graph) -> str {
+    let out = ""
+    let todo: Vec<Step> = []
+    if g.find("root") is .Some(r) { todo.push(Step { at: r, prefix: "", last: true }) }
+    let lines: u64 = 0
+    while todo.len() > 0 && lines <= g.nodes.len() {
+        let s = todo.pop() ?? Step { at: 0, prefix: "", last: true }
+        let root = g.ids[s.at] == "root"
+        if lines > 0 { out.push("\n") }
+        lines += 1
+        if !root { out.push(s.prefix); out.push(if s.last { "└── " } else { "├── " }) }
+        out.push(g.label(s.at))
+        let below = if root { s.prefix.clone() } else if s.last { "${s.prefix}    " } else { "${s.prefix}│   " }
+        let children: Vec<u64> = []
+        if !g.nodes[s.at].empty("children") {
+            for c in evo.json.texts(g.nodes[s.at].raw("children")) { if g.find(c) is .Some(i) { children.push(i) } }
+        }
+        children.sort_unstable()
+        // The last one goes in first, because the newest entry comes out first.
+        let k = children.len()
+        while k > 0 { k -= 1; todo.push(Step { at: children[k], prefix: below.clone(), last: k + 1 == children.len() }) }
+    }
+    out
+}
+
+fn sample() -> Graph {
+    let g = Graph.new("T")
+    for t in [("exp_0000", "root", "committed", "1.0"), ("exp_0001", "exp_0000", "committed", "3.0"), ("exp_0002", "exp_0000", "committed", "3.0"),
+        ("exp_0003", "exp_0001", "evaluated", "9.0"), ("exp_0004", "exp_0002", "committed", "2.0"), ("exp_0005", "exp_0004", "failed", "null")] {
+        let n = evo.json.Obj.new()
+        n.put("parent", evo.json.quote(t.1))
+        n.put("status", evo.json.quote(t.2))
+        n.put("score", t.3.clone())
+        n.put("commit", "\"c\"")
+        n.put("children", "[]")
+        n.put("hypothesis", "\"h\"")
+        g.insert(t.0, move n)
+        if g.find(t.1) is .Some(p) {
+            let all = evo.json.append(g.nodes[p].raw("children"), evo.json.quote(t.0))
+            g.nodes[p].put("children", all)
+        }
+    }
+    g
+}
+
+test "best and frontier" {
+    let g = sample()
+    assert g.ids[g.best("max") ?? 99] == "exp_0001"
+    assert g.ids[g.best("min") ?? 99] == "exp_0000"
+    assert [g.ids[i].clone() for i in g.frontier("max")] == ["exp_0001", "exp_0004"]
+    assert [g.ids[i].clone() for i in g.frontier("min")] == ["exp_0004", "exp_0001"]
+}
+
+test "an invalid node takes its descendants with it" {
+    let g = sample()
+    let i = g.at("exp_0002")?
+    g.nodes[i].put("status", "\"pruned\"")
+    g.nodes[i].put("prune_kind", "\"invalid\"")
+    assert g.invalid() == [false, false, true, false, true, true, false]
+    assert (g.invalidated_by("exp_0005")? ?? "") == "exp_0002"
+    assert g.invalidated_by("exp_0003")?.is_none()
+    assert [g.ids[i].clone() for i in g.frontier("max")] == ["exp_0001"]
+    g.nodes[i].put("prune_kind", "\"exhausted\"")
+    assert g.kept(i, g.invalid())
+    assert [g.ids[i].clone() for i in g.frontier("max")] == ["exp_0001", "exp_0004"]
+}
+
+test "gates are inherited once" {
+    let g = sample()
+    g.nodes[g.at("root")?].put("gates", r#"[{"name":"a","command":"1"}]"#)
+    g.nodes[g.at("exp_0002")?].put("gates", r#"[{"name":"a","command":"2"},{"name":"b","command":"3"}]"#)
+    let found = g.gates("exp_0005")?
+    assert ["${x.0.text("command")}${x.1}" for x in found] == ["1root", "3exp_0002"]
+    assert g.gates("exp_0001")?.len() == 1
+}
+
+test "tree" {
+    assert sample().tree() == "root root\n└── exp_0000 committed score=1.0 h\n    ├── exp_0001 committed score=3.0 h\n    │   └── exp_0003 evaluated score=9.0 h\n    └── exp_0002 committed score=3.0 h\n        └── exp_0004 committed score=2.0 h\n            └── exp_0005 failed h"
+}
+
+test "reads what it writes" {
+    let g = sample()
+    let out = std.bytes.Bytes.new()
+    g.write(mut out)
+    let again = std.bytes.Bytes.new()
+    Graph.parse(out)?.write(mut again)
+    assert out.to_str()? == again.to_str()?
+    assert out.to_str()?.starts_with("{\n  \"next_id\": 0,\n  \"nodes\": {\n    \"exp_0000\": {\n      \"children\": [\n")
+    assert out.to_str()?.ends_with("  },\n  \"root\": \"root\",\n  \"workspace_notes\": []\n}\n")
+}
+
+test "a loop in the tree is an error" {
+    let g = sample()
+    g.nodes[g.at("exp_0000")?].put("parent", "\"exp_0001\"")
+    assert (try g.path("exp_0003")).is_err()
+    assert g.invalid().len() == 7
+}
+
+test "keeping" {
+    assert keeps("max", 1.0, .None) && keeps("max", 1.0, .Some(1.0)) && !keeps("max", 0.9, .Some(1.0))
+    assert keeps("min", 0.9, .Some(1.0)) && !keeps("min", 1.1, .Some(1.0))
+}
