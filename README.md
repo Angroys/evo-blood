@@ -1,14 +1,11 @@
-# evo-blood
+# evo-blood: an evo alternative in Blood for automated git repository experiments
 
-Automated experiments for a repository. Each experiment gets its own branch and git worktree, a benchmark gives it a
-score, and the change is kept only if the score is at least as good as before and all gates pass. It is the local
-engine of [evo](https://github.com/evo-hq/evo) as one small program written in Blood, without Python and without any
-model calls. What proposes a change is a command of yours.
-
-Blood is pre-alpha (made with 0.0.23), and so is this tool. It is not made or endorsed by the evo authors.
+evo-blood is a standalone port of the local engine of [evo](https://github.com/evo-hq/evo) written in [Blood](https://github.com/anomalyco/blood) for running automated experiments in a git repository without Python or model calls. Each experiment gets its own branch and git worktree, runs your proposal command and benchmark, and keeps changes only when the score holds or improves and all gates pass. This first version is not a full copy of evo yet and is not made or endorsed by the evo authors. Blood is pre-alpha (made with 0.0.23), and so is this tool.
 
 > **Not a full copy yet.** This first version does part of what evo does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -81,6 +78,20 @@ largest process, git included.
 | `run`, trivial benchmark | 0.22 s, 42 MB | 0.09 s, 6 MB |
 | `run`, 40 MB log | 0.29 s, 118 MB | 0.13 s, 6 MB |
 | `run`, result with 400,000 tasks | 0.91 s, 234 MB | 0.46 s, 123 MB |
+
+## Questions
+
+### Can evo-blood replace evo?
+
+No, this pre-alpha first version built on pre-alpha Blood 0.0.23 only covers evo's local experiment engine. It is missing the dashboard, agent hosts, skills and dispatch, telemetry, pool/remote/gitdir backends, `evo env`, runtime hooks, random and per-task frontier strategies, `scratchpad`, `report`, `--from-artifact`, `workspace`, and the file commands. Workspaces using another backend, runtime hooks, or stored variables are refused.
+
+### Can evo-blood and evo 0.8.0 share the same repository workspace?
+
+Yes, the files and locks in `.evo` use the same format, so evo-blood and evo 0.8.0 can work on one workspace as long as it does not rely on unsupported backends, hooks, or stored variables. evo-blood also adds `loop` and `failures` commands and differs in details such as requiring finite scores, committing kept changes on `done`, and using `argmax` by default for `frontier`.
+
+### How do evo-blood speed and memory compare to evo 0.8.0?
+
+In approximate 3-run medians measured by this project on an Apple silicon Mac, `status` on 5000 experiments took 0.04 s and 22 MB versus 0.17 s and 68 MB for evo 0.8.0. Running a benchmark with a 40 MB log took 0.13 s and 6 MB versus 0.29 s and 118 MB, and a result with 400,000 tasks took 0.46 s and 123 MB versus 0.91 s and 234 MB.
 
 ## Licence
 
